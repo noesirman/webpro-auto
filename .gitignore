@@ -1,0 +1,9 @@
+.env
+auth.json
+bot_state.json
+temp_lampiran/
+debug_login.png
+riwayat_approve.csv
+*.log
+venv/
+__pycache__/

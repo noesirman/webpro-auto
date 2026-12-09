@@ -1,0 +1,6 @@
+playwright
+google-genai
+pydantic
+pillow
+python-dotenv
+python-telegram-bot[job-queue]
