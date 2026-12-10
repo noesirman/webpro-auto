@@ -86,6 +86,8 @@ def load_state() -> dict:
         "mode": "confirm" if DEFAULT_DRY_RUN else "auto",
         "paused": False,
         "model": DEFAULT_MODEL,
+        "interval_minutes": CHECK_INTERVAL_MINUTES,
+        "work_hours_only": WORK_HOURS_ONLY,
         "ignored_ids": [],
         "notified_ids": [],
         "pending_stage2": [],
@@ -404,6 +406,38 @@ def build_proposal_keyboard(row_id: str, total_imgs: int) -> InlineKeyboardMarku
     return InlineKeyboardMarkup(buttons)
 
 
+async def kirim_laporan_direct(
+    bot,
+    chat_id: str,
+    row_id: str,
+    data_proposal: dict,
+    status_pipeline: str,
+    selesai_penuh: bool,
+):
+    rb_code = html.escape(normalize_rb(row_id))
+    bu = html.escape(data_proposal.get("Nama BU", "-"))
+    tgl = html.escape(data_proposal.get("Tanggal", "-"))
+    judul = html.escape(data_proposal.get("Judul proposal", "-"))
+
+    teks = (
+        f"{status_pipeline}\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"<b>No. RB:</b> <code>{rb_code}</code>\n"
+        f"<b>Unit Bisnis:</b> {bu}\n"
+        f"<b>Tanggal:</b> {tgl}\n"
+        f"<b>Judul:</b> {judul}\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"<b>Verifikasi AI:</b> <i>Dilewati (Mode DIRECT)</i>"
+    )
+    keyboard = None if selesai_penuh else build_proposal_keyboard(row_id, 0)
+    await bot.send_message(
+        chat_id=chat_id,
+        text=teks,
+        parse_mode=ParseMode.HTML,
+        reply_markup=keyboard,
+    )
+
+
 async def kirim_laporan_proposal(
     bot,
     chat_id: str,
@@ -473,7 +507,9 @@ async def proses_pengecekan_antrean(bot, chat_id: str, is_manual: bool = False):
 
     async with browser_lock:
         state = load_state()
-        is_auto_mode = state["mode"] == "auto"
+        current_mode = state["mode"]
+        is_auto_mode = current_mode == "auto"
+        is_direct_mode = current_mode == "direct"
         model_name = state["model"]
         ignored_ids = set(state.get("ignored_ids", []))
         notified_ids = set(state.get("notified_ids", []))
@@ -543,26 +579,52 @@ async def proses_pengecekan_antrean(bot, chat_id: str, is_manual: bool = False):
                     total_diproses += 1
 
                     try:
-                        logger.info(f"[PORTAL] Membuka & mengunduh lampiran {normalize_rb(row_id)}...")
-                        data_proposal, catatan, daftar_gambar = await ekstrak_detail_dan_gambar(page, target_row, row_id)
-                        hasil, used_model = await cek_kesesuaian_ai(model_name, data_proposal, catatan, daftar_gambar)
-                        status_ai = "SESUAI" if hasil.sesuai else "TIDAK SESUAI"
-                        logger.info(f"[AI] {normalize_rb(row_id)} -> {status_ai} ({used_model})")
-
-                        lolos_s1 = False
-                        if hasil.sesuai and is_auto_mode:
+                        if is_direct_mode:
+                            bu_row = (await target_row.locator('[data-column-id="2"]').inner_text()).strip() if await target_row.locator('[data-column-id="2"]').count() > 0 else "-"
+                            tgl_row = (await target_row.locator('[data-column-id="3"]').inner_text()).strip() if await target_row.locator('[data-column-id="3"]').count() > 0 else "-"
+                            judul_row = (await target_row.locator('[data-column-id="4"]').inner_text()).strip() if await target_row.locator('[data-column-id="4"]').count() > 0 else "-"
+                            data_proposal = {
+                                "Proposal ID": row_id,
+                                "Nama BU": bu_row,
+                                "Tanggal": tgl_row,
+                                "Judul proposal": judul_row,
+                            }
+                            logger.info(f"[DIRECT] {normalize_rb(row_id)} -> melewati cek AI, langsung eksekusi Tahap 1...")
                             lolos_s1 = await proses_tahap1_inbox_cabang(page, row_id)
                             if lolos_s1:
                                 pending_s2.add(row_id)
 
-                        kandidat_laporan.append({
-                            "row_id": row_id,
-                            "data_proposal": data_proposal,
-                            "hasil": hasil,
-                            "used_model": used_model,
-                            "daftar_gambar": daftar_gambar,
-                            "lolos_s1": lolos_s1,
-                        })
+                            kandidat_laporan.append({
+                                "row_id": row_id,
+                                "data_proposal": data_proposal,
+                                "hasil": None,
+                                "used_model": "DIRECT (Tanpa AI)",
+                                "daftar_gambar": [],
+                                "lolos_s1": lolos_s1,
+                                "is_direct": True,
+                            })
+                        else:
+                            logger.info(f"[PORTAL] Membuka & mengunduh lampiran {normalize_rb(row_id)}...")
+                            data_proposal, catatan, daftar_gambar = await ekstrak_detail_dan_gambar(page, target_row, row_id)
+                            hasil, used_model = await cek_kesesuaian_ai(model_name, data_proposal, catatan, daftar_gambar)
+                            status_ai = "SESUAI" if hasil.sesuai else "TIDAK SESUAI"
+                            logger.info(f"[AI] {normalize_rb(row_id)} -> {status_ai} ({used_model})")
+
+                            lolos_s1 = False
+                            if hasil.sesuai and is_auto_mode:
+                                lolos_s1 = await proses_tahap1_inbox_cabang(page, row_id)
+                                if lolos_s1:
+                                    pending_s2.add(row_id)
+
+                            kandidat_laporan.append({
+                                "row_id": row_id,
+                                "data_proposal": data_proposal,
+                                "hasil": hasil,
+                                "used_model": used_model,
+                                "daftar_gambar": daftar_gambar,
+                                "lolos_s1": lolos_s1,
+                                "is_direct": False,
+                            })
 
                     except Exception as err_item:
                         logger.error(f"Error memproses ID #{row_id}: {err_item}")
@@ -610,54 +672,87 @@ async def proses_pengecekan_antrean(bot, chat_id: str, is_manual: bool = False):
                 rb_code = normalize_rb(rid)
                 dp = item["data_proposal"]
                 hs = item["hasil"]
+                is_dir = item.get("is_direct", False)
                 no_prop = dp.get("Proposal ID", rid)
                 bu = dp.get("Nama BU", "-")
                 biaya = dp.get("Biaya lain-lain", "-")
 
                 selesai_penuh = False
-                if item["lolos_s1"] and rid in selesai_s3:
-                    status_pipeline = "✅ <b>SELESAI 3 TAHAP</b>\n<i>Inbox Cabang ✓ → Update Status Cabang ✓ → Inbox Pusat ✓</i>"
-                    st_short = "Cabang: ✅ To PST | Pusat: ✅ Accept"
-                    selesai_penuh = True
-                    total_selesai_3tahap += 1
-                    record_recap(state, "accepted", f"{rb_code} ({no_prop}) - {bu} [{biaya}]")
-                    shutil.rmtree(os.path.join("temp_lampiran", rid), ignore_errors=True)
-                elif item["lolos_s1"] and rid in selesai_s2:
-                    status_pipeline = "🟡 <b>TAHAP 1 & 2 SELESAI (Tertahan di Inbox Pusat)</b>\n<i>Inbox Cabang ✓ → Update Status Cabang ✓ → Inbox Pusat ⏳</i>"
-                    st_short = "Cabang: ✅ To PST | Pusat: ⚠️ Tertahan"
-                    total_tertahan += 1
-                    notified_ids.add(rid)
-                elif item["lolos_s1"]:
-                    status_pipeline = "🟡 <b>TAHAP 1 SELESAI (Tertahan di Update Status Cabang)</b>\n<i>Inbox Cabang ✓ → Update Status Cabang ⏳</i>"
-                    st_short = "Cabang: ⚠️ Tertahan | Pusat: ⏳ Menunggu"
-                    total_tertahan += 1
-                    notified_ids.add(rid)
-                elif hs.sesuai:
-                    status_pipeline = "🟢 <b>AI: SESUAI (Menunggu Konfirmasi 3 Tahap)</b>"
-                    st_short = "⏳ Menunggu Konfirmasi"
-                    total_tertahan += 1
-                    notified_ids.add(rid)
-                    record_recap(state, "held", f"{rb_code} ({no_prop}) - {bu} [{biaya}]")
+                if is_dir:
+                    if item["lolos_s1"] and rid in selesai_s3:
+                        status_pipeline = "⚡ <b>DIRECT APPROVE — SELESAI 3 TAHAP</b>\n<i>Inbox Cabang ✓ → Update Status Cabang ✓ → Inbox Pusat ✓</i>"
+                        st_short = "⚡ Direct: Cabang ✅ | Pusat ✅"
+                        selesai_penuh = True
+                        total_selesai_3tahap += 1
+                        record_recap(state, "accepted", f"{rb_code} - {bu} [Direct]")
+                    elif item["lolos_s1"] and rid in selesai_s2:
+                        status_pipeline = "🟡 <b>DIRECT — TAHAP 1 & 2 SELESAI (Tertahan di Inbox Pusat)</b>\n<i>Inbox Cabang ✓ → Update Status Cabang ✓ → Inbox Pusat ⏳</i>"
+                        st_short = "⚡ Direct: Cabang ✅ | Pusat ⚠️"
+                        total_tertahan += 1
+                        notified_ids.add(rid)
+                    elif item["lolos_s1"]:
+                        status_pipeline = "🟡 <b>DIRECT — TAHAP 1 SELESAI (Tertahan di Update Status Cabang)</b>\n<i>Inbox Cabang ✓ → Update Status Cabang ⏳</i>"
+                        st_short = "⚡ Direct: Cabang ⚠️ | Pusat ⏳"
+                        total_tertahan += 1
+                        notified_ids.add(rid)
+                    else:
+                        status_pipeline = "❌ <b>DIRECT — GAGAL PROSES INBOX CABANG</b>"
+                        st_short = "❌ Gagal Tahap 1"
+                        total_tertahan += 1
+                        notified_ids.add(rid)
+
+                    rb_summary_lines.append(f"• <code>{html.escape(rb_code)}</code> — {st_short}")
+                    await kirim_laporan_direct(
+                        bot=bot,
+                        chat_id=chat_id,
+                        row_id=rid,
+                        data_proposal=dp,
+                        status_pipeline=status_pipeline,
+                        selesai_penuh=selesai_penuh,
+                    )
                 else:
-                    status_pipeline = "⚠️ <b>AI: PERLU CEK MANUAL (Selisih/Kurang Jelas)</b>"
-                    st_short = "⚠️ Selisih / Cek Manual"
-                    total_tertahan += 1
-                    notified_ids.add(rid)
-                    record_recap(state, "held", f"{rb_code} ({no_prop}) - {bu} [{biaya}]")
+                    if item["lolos_s1"] and rid in selesai_s3:
+                        status_pipeline = "✅ <b>SELESAI 3 TAHAP</b>\n<i>Inbox Cabang ✓ → Update Status Cabang ✓ → Inbox Pusat ✓</i>"
+                        st_short = "Cabang: ✅ To PST | Pusat: ✅ Accept"
+                        selesai_penuh = True
+                        total_selesai_3tahap += 1
+                        record_recap(state, "accepted", f"{rb_code} ({no_prop}) - {bu} [{biaya}]")
+                        shutil.rmtree(os.path.join("temp_lampiran", rid), ignore_errors=True)
+                    elif item["lolos_s1"] and rid in selesai_s2:
+                        status_pipeline = "🟡 <b>TAHAP 1 & 2 SELESAI (Tertahan di Inbox Pusat)</b>\n<i>Inbox Cabang ✓ → Update Status Cabang ✓ → Inbox Pusat ⏳</i>"
+                        st_short = "Cabang: ✅ To PST | Pusat: ⚠️ Tertahan"
+                        total_tertahan += 1
+                        notified_ids.add(rid)
+                    elif item["lolos_s1"]:
+                        status_pipeline = "🟡 <b>TAHAP 1 SELESAI (Tertahan di Update Status Cabang)</b>\n<i>Inbox Cabang ✓ → Update Status Cabang ⏳</i>"
+                        st_short = "Cabang: ⚠️ Tertahan | Pusat: ⏳ Menunggu"
+                        total_tertahan += 1
+                        notified_ids.add(rid)
+                    elif hs.sesuai:
+                        status_pipeline = "🟢 <b>AI: SESUAI (Menunggu Konfirmasi 3 Tahap)</b>"
+                        st_short = "⏳ Menunggu Konfirmasi"
+                        total_tertahan += 1
+                        notified_ids.add(rid)
+                        record_recap(state, "held", f"{rb_code} ({no_prop}) - {bu} [{biaya}]")
+                    else:
+                        status_pipeline = "⚠️ <b>AI: PERLU CEK MANUAL (Selisih/Kurang Jelas)</b>"
+                        st_short = "⚠️ Selisih / Cek Manual"
+                        total_tertahan += 1
+                        notified_ids.add(rid)
+                        record_recap(state, "held", f"{rb_code} ({no_prop}) - {bu} [{biaya}]")
 
-                rb_summary_lines.append(f"• <code>{html.escape(rb_code)}</code> — {st_short}")
-
-                await kirim_laporan_proposal(
-                    bot=bot,
-                    chat_id=chat_id,
-                    row_id=rid,
-                    data_proposal=dp,
-                    hasil=hs,
-                    used_model=item["used_model"],
-                    daftar_gambar=item["daftar_gambar"],
-                    status_pipeline=status_pipeline,
-                    selesai_penuh=selesai_penuh,
-                )
+                    rb_summary_lines.append(f"• <code>{html.escape(rb_code)}</code> — {st_short}")
+                    await kirim_laporan_proposal(
+                        bot=bot,
+                        chat_id=chat_id,
+                        row_id=rid,
+                        data_proposal=dp,
+                        hasil=hs,
+                        used_model=item["used_model"],
+                        daftar_gambar=item["daftar_gambar"],
+                        status_pipeline=status_pipeline,
+                        selesai_penuh=selesai_penuh,
+                    )
 
             state["notified_ids"] = list(notified_ids)
             state["pending_stage2"] = list(pending_s2)
@@ -709,6 +804,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "<b>Kontrol & Pengaturan:</b>\n"
         "• /mode <code>auto</code> — Otomatis approve 3 tahap jika AI menyatakan sesuai\n"
         "• /mode <code>confirm</code> — AI lapor dulu, klik Accept 3 tahap via tombol\n"
+        "• /mode <code>direct</code> — Tanpa cek AI, langsung approve 3 tahap sampai Inbox Pusat\n"
+        "• /jadwal <code>&lt;menit&gt;</code> — Ubah interval & jam operasional jadwal\n"
         "• /pause — Jeda pengecekan otomatis terjadwal\n"
         "• /resume — Aktifkan kembali pengecekan terjadwal\n"
         "• /model <code>&lt;nama&gt;</code> — Ganti model Gemini AI\n\n"
@@ -1000,18 +1097,37 @@ async def cmd_mode(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_authorized(update):
         return
     state = load_state()
-    if not context.args or context.args[0].lower() not in ("auto", "confirm"):
+    alias_map = {
+        "auto": "auto",
+        "confirm": "confirm",
+        "direct": "direct",
+        "bypass": "direct",
+        "langsung": "direct",
+    }
+    arg = context.args[0].lower() if context.args else ""
+    if arg not in alias_map:
         await update.message.reply_text(
-            f"Mode saat ini: <b>{state['mode'].upper()}</b>\nGunakan <code>/mode auto</code> atau <code>/mode confirm</code>.",
+            f"Mode saat ini: <b>{state['mode'].upper()}</b>\n\n"
+            f"Pilihan mode:\n"
+            f"• <code>/mode confirm</code> — Cek AI dulu, Accept via tombol\n"
+            f"• <code>/mode auto</code> — Cek AI dulu, otomatis Accept 3 tahap jika sesuai\n"
+            f"• <code>/mode direct</code> — Tanpa cek AI, langsung Accept 3 tahap sampai Inbox Pusat",
             parse_mode=ParseMode.HTML,
         )
         return
 
-    new_mode = context.args[0].lower()
+    new_mode = alias_map[arg]
     state["mode"] = new_mode
     save_state(state)
-    ket = "AI langsung approve 3 tahap jika sesuai." if new_mode == "auto" else "AI melapor dulu, klik Accept 3 tahap via tombol."
-    await update.message.reply_text(f"✅ Mode diubah ke <b>{new_mode.upper()}</b>.\n{ket}", parse_mode=ParseMode.HTML)
+    keterangan_mode = {
+        "confirm": "AI melapor dulu, klik Accept 3 tahap via tombol.",
+        "auto": "AI langsung approve 3 tahap jika sesuai.",
+        "direct": "Tanpa cek AI, langsung eksekusi Accept 3 tahap sampai Inbox Pusat.",
+    }
+    await update.message.reply_text(
+        f"✅ Mode diubah ke <b>{new_mode.upper()}</b>.\n{keterangan_mode[new_mode]}",
+        parse_mode=ParseMode.HTML,
+    )
 
 
 async def cmd_pause(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1049,12 +1165,91 @@ async def cmd_model(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"✅ Model AI diubah ke <code>{html.escape(new_model)}</code>.", parse_mode=ParseMode.HTML)
 
 
+async def cmd_jadwal(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_authorized(update):
+        return
+    state = load_state()
+    interval_now = int(state.get("interval_minutes", CHECK_INTERVAL_MINUTES))
+    work_only_now = bool(state.get("work_hours_only", WORK_HOURS_ONLY))
+
+    if not context.args:
+        status_str = "⏸️ Dijeda (Paused)" if state.get("paused") else "▶️ Aktif"
+        jam_str = "Senin–Jumat 08:00–18:00 WIB" if work_only_now else "24 Jam (Setiap Hari)"
+        await update.message.reply_text(
+            f"⏰ <b>Pengaturan Jadwal Otomatis</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"• <b>Status:</b> {status_str}\n"
+            f"• <b>Interval Cek:</b> Tiap <b>{interval_now} menit</b>\n"
+            f"• <b>Jam Operasional:</b> {jam_str}\n\n"
+            f"<b>Cara Ubah Jadwal:</b>\n"
+            f"• <code>/jadwal 30</code> — Cek otomatis tiap 30 menit\n"
+            f"• <code>/jadwal 60</code> — Cek otomatis tiap 60 menit (1 jam)\n"
+            f"• <code>/jadwal jamkerja</code> — Aktif hanya Senin–Jumat 08:00–18:00 WIB\n"
+            f"• <code>/jadwal 24jam</code> — Aktif 24 jam penuh setiap hari",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    arg = context.args[0].strip().lower()
+
+    if arg.isdigit():
+        menit = int(arg)
+        if menit < 1 or menit > 1440:
+            await update.message.reply_text("⚠️ Masukkan angka interval antara <b>1</b> sampai <b>1440</b> menit (24 jam).", parse_mode=ParseMode.HTML)
+            return
+
+        state["interval_minutes"] = menit
+        save_state(state)
+
+        for job in context.job_queue.get_jobs_by_name("auto_check_job"):
+            job.schedule_removal()
+
+        context.job_queue.run_repeating(
+            scheduled_check,
+            interval=menit * 60,
+            first=menit * 60,
+            name="auto_check_job",
+        )
+
+        catatan_pause = "\n<i>(Catatan: Jadwal sedang dijeda, kirim /resume untuk mengaktifkan)</i>" if state.get("paused") else ""
+        await update.message.reply_text(
+            f"✅ Interval pengecekan otomatis diubah menjadi tiap <b>{menit} menit</b>.{catatan_pause}",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    if arg in ("jamkerja", "kerja", "office"):
+        state["work_hours_only"] = True
+        save_state(state)
+        await update.message.reply_text(
+            "✅ Jam operasional diubah ke <b>Jam Kerja (Senin–Jumat, 08:00–18:00 WIB)</b>.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    if arg in ("24jam", "24", "full", "semua"):
+        state["work_hours_only"] = False
+        save_state(state)
+        await update.message.reply_text(
+            "✅ Jam operasional diubah ke <b>24 Jam Penuh (Setiap Hari)</b>.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    await update.message.reply_text(
+        "⚠️ Format tidak dikenali. Gunakan <code>/jadwal 30</code>, <code>/jadwal 60</code>, <code>/jadwal jamkerja</code>, atau <code>/jadwal 24jam</code>.",
+        parse_mode=ParseMode.HTML,
+    )
+
+
 async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_authorized(update):
         return
     state = load_state()
-    status_jadwal = "⏸️ Dijeda (Paused)" if state["paused"] else f"▶️ Aktif (tiap {CHECK_INTERVAL_MINUTES} menit)"
-    jam_kerja = "Senin–Jumat 08:00–18:00 WIB" if WORK_HOURS_ONLY else "24 Jam"
+    interval_now = int(state.get("interval_minutes", CHECK_INTERVAL_MINUTES))
+    work_only_now = bool(state.get("work_hours_only", WORK_HOURS_ONLY))
+    status_jadwal = "⏸️ Dijeda (Paused)" if state["paused"] else f"▶️ Aktif (tiap {interval_now} menit)"
+    jam_kerja = "Senin–Jumat 08:00–18:00 WIB" if work_only_now else "24 Jam"
     teks = (
         f"📡 <b>Status Bot Verifikasi Proposal</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
@@ -1215,7 +1410,7 @@ async def scheduled_check(context: ContextTypes.DEFAULT_TYPE):
     if state.get("paused", False):
         return
 
-    if WORK_HOURS_ONLY:
+    if state.get("work_hours_only", WORK_HOURS_ONLY):
         now = datetime.now(WIB)
         if now.weekday() >= 5 or not (dt_time(8, 0) <= now.time() <= dt_time(18, 0)):
             return
@@ -1230,9 +1425,10 @@ async def post_init(application: Application):
             BotCommand("lanjut", "Proses antrean Update Status Cabang & Inbox Pusat"),
             BotCommand("antrean", "Lihat daftar proposal pending Inbox Cabang"),
             BotCommand("detail", "Ambil detail & foto lampiran proposal"),
-            BotCommand("mode", "Ubah mode (auto / confirm)"),
+            BotCommand("mode", "Ubah mode (auto / confirm / direct)"),
             BotCommand("status", "Cek status bot & konfigurasi"),
             BotCommand("rekap", "Rekap verifikasi hari ini"),
+            BotCommand("jadwal", "Atur interval & jam operasional otomatis"),
             BotCommand("pause", "Jeda pengecekan terjadwal"),
             BotCommand("resume", "Aktifkan pengecekan terjadwal"),
             BotCommand("model", "Ganti model Gemini AI"),
@@ -1241,7 +1437,7 @@ async def post_init(application: Application):
 
     state = load_state()
     waktu_wib = datetime.now(WIB).strftime("%d %b %Y, %H:%M:%S WIB")
-    jadwal_str = "Dijeda (Paused)" if state.get("paused") else f"Tiap {CHECK_INTERVAL_MINUTES} menit"
+    jadwal_str = "Dijeda (Paused)" if state.get("paused") else f"Tiap {state.get('interval_minutes', CHECK_INTERVAL_MINUTES)} menit"
     try:
         await application.bot.send_message(
             chat_id=ALLOWED_CHAT_ID,
@@ -1312,6 +1508,7 @@ def main():
     app.add_handler(CommandHandler("antrean", cmd_antrean))
     app.add_handler(CommandHandler("detail", cmd_detail))
     app.add_handler(CommandHandler("mode", cmd_mode))
+    app.add_handler(CommandHandler("jadwal", cmd_jadwal))
     app.add_handler(CommandHandler("pause", cmd_pause))
     app.add_handler(CommandHandler("resume", cmd_resume))
     app.add_handler(CommandHandler("model", cmd_model))
@@ -1319,10 +1516,13 @@ def main():
     app.add_handler(CommandHandler("rekap", cmd_rekap))
     app.add_handler(CallbackQueryHandler(handle_callback))
 
+    init_state = load_state()
+    init_interval = int(init_state.get("interval_minutes", CHECK_INTERVAL_MINUTES))
     app.job_queue.run_repeating(
         scheduled_check,
-        interval=CHECK_INTERVAL_MINUTES * 60,
+        interval=init_interval * 60,
         first=15,
+        name="auto_check_job",
     )
 
     logger.info("====================================================")
