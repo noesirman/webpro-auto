@@ -90,6 +90,7 @@ def load_state() -> dict:
         "work_hours_only": WORK_HOURS_ONLY,
         "ignored_ids": [],
         "notified_ids": [],
+        "notified_ok_dirut": [],
         "pending_stage2": [],
         "pending_stage3": [],
         "last_run": "-",
@@ -788,6 +789,162 @@ async def proses_pengecekan_antrean(bot, chat_id: str, is_manual: bool = False):
                 )
 
 
+async def _get_cell_text(row, col_id: int) -> str:
+    cell = row.locator(f'[data-column-id="{col_id}"]').first
+    if await cell.count() == 0:
+        return ""
+    return " ".join((await cell.inner_text()).split())
+
+
+async def cek_status_ok_dirut(
+    bot,
+    chat_id: str,
+    is_manual: bool = False,
+    tampilkan_semua: bool = False,
+):
+    if browser_lock.locked():
+        if is_manual:
+            await bot.send_message(
+                chat_id=chat_id,
+                text="⏳ Bot sedang menjalankan pengecekan lain. Tunggu sebentar...",
+            )
+        return
+
+    async with browser_lock:
+        state = load_state()
+        notified_ok = set(state.get("notified_ok_dirut", []))
+
+        if is_manual:
+            mode_lbl = "Semua Data" if tampilkan_semua else "Update Baru"
+            await bot.send_message(
+                chat_id=chat_id,
+                text=f"🔎 Memindai <b>Update Status Pusat</b> untuk status <b>OK Dirut</b> ({mode_lbl})...",
+                parse_mode=ParseMode.HTML,
+            )
+
+        hasil_ok_dirut = []
+        total_dipindai = 0
+        seen_keys = set()
+
+        try:
+            async with async_playwright() as p:
+                browser = await p.chromium.launch(
+                    headless=HEADLESS,
+                    args=["--no-sandbox", "--disable-dev-shm-usage"],
+                )
+                context = await browser.new_context(viewport={"width": 1440, "height": 900})
+                page = await context.new_page()
+
+                await login_portal(page)
+                await navigasi_ke_menu(page, "/admin/updatestatuspusat")
+
+                # Maksimalkan jumlah baris per halaman jika dropdown tersedia
+                per_page_select = page.locator('select[aria-label="Rows per page"]').first
+                if await per_page_select.count() > 0 and await per_page_select.is_visible():
+                    options = await per_page_select.locator("option").all_inner_texts()
+                    numeric_opts = [opt.strip() for opt in options if opt.strip().isdigit()]
+                    if numeric_opts:
+                        max_opt = max(numeric_opts, key=int)
+                        await per_page_select.select_option(max_opt)
+                        await page.wait_for_timeout(1500)
+
+                while True:
+                    rows = await page.locator("div.rdt_TableBody div.rdt_TableRow").all()
+                    for r in rows:
+                        status_val = await _get_cell_text(r, 9)
+                        if not status_val:
+                            continue
+
+                        total_dipindai += 1
+                        if "ok dirut" not in status_val.lower():
+                            continue
+
+                        reg1 = await _get_cell_text(r, 2)
+                        reg2 = await _get_cell_text(r, 3)
+                        no_proposal = await _get_cell_text(r, 4) or "-"
+                        bu = await _get_cell_text(r, 5) or "-"
+                        tanggal = await _get_cell_text(r, 6) or "-"
+                        judul = await _get_cell_text(r, 7) or "-"
+
+                        raw_rb = reg2 if reg2 and reg2 != "-" else (reg1 if reg1 and reg1 != "-" else "-")
+                        no_rb = normalize_rb(raw_rb) if raw_rb != "-" else "-"
+
+                        unique_key = f"{no_rb}|{no_proposal}"
+                        if unique_key in seen_keys:
+                            continue
+                        seen_keys.add(unique_key)
+
+                        hasil_ok_dirut.append({
+                            "unique_key": unique_key,
+                            "no_rb": no_rb,
+                            "no_proposal": no_proposal,
+                            "bu": bu,
+                            "tanggal": tanggal,
+                            "judul": judul,
+                            "status": status_val,
+                        })
+
+                    next_btn = page.locator("#pagination-next-page")
+                    if await next_btn.is_visible() and not await next_btn.is_disabled():
+                        await next_btn.click()
+                        await page.wait_for_timeout(1200)
+                    else:
+                        break
+
+                await browser.close()
+
+            item_kirim = []
+            for item in hasil_ok_dirut:
+                key = item["unique_key"]
+                if tampilkan_semua or key not in notified_ok:
+                    item_kirim.append(item)
+                notified_ok.add(key)
+
+            state["notified_ok_dirut"] = sorted(notified_ok)
+            save_state(state)
+
+            if not item_kirim:
+                if is_manual:
+                    await bot.send_message(
+                        chat_id=chat_id,
+                        text=(
+                            f"✨ Tidak ada proposal berstatus <b>OK Dirut</b> baru di Update Status Pusat "
+                            f"(total dipindai: {total_dipindai} baris, total OK Dirut aktif: {len(hasil_ok_dirut)}).\n\n"
+                            f"💡 <i>Kirim <code>/okdirut semua</code> untuk melihat seluruh daftar OK Dirut aktif.</i>"
+                        ),
+                        parse_mode=ParseMode.HTML,
+                    )
+                return
+
+            waktu_wib = datetime.now(WIB).strftime("%d %b %Y, %H:%M WIB")
+            label_mode = "Semua Daftar Aktif" if tampilkan_semua else "Update Baru"
+            lines = [
+                f"📌 <b>Update Status Pusat — OK Dirut ({label_mode})</b>",
+                f"<i>Waktu Cek: {waktu_wib} | Dipindai: {total_dipindai} baris</i>",
+                f"Ditemukan: <b>{len(item_kirim)}</b> proposal",
+                "━━━━━━━━━━━━━━━━━━━━",
+            ]
+
+            for item in item_kirim:
+                lines.append(
+                    f"• <code>{html.escape(item['no_rb'])}</code> | <b>{html.escape(item['bu'])}</b> ({html.escape(item['tanggal'])})\n"
+                    f"  No: <code>{html.escape(item['no_proposal'])}</code> | Status: <b>{html.escape(item['status'])}</b>\n"
+                    f"  <i>{html.escape(item['judul'][:140])}</i>"
+                )
+
+            await kirim_pesan_panjang(bot, chat_id, "\n".join(lines))
+            logger.info(f"[OK DIRUT] Mengirim {len(item_kirim)} proposal OK Dirut ke Telegram.")
+
+        except Exception as e:
+            logger.exception("Error saat memeriksa Update Status Pusat (OK Dirut):")
+            if is_manual:
+                await bot.send_message(
+                    chat_id=chat_id,
+                    text=f"❌ Gagal memeriksa Update Status Pusat:\n<code>{html.escape(str(e))}</code>",
+                    parse_mode=ParseMode.HTML,
+                )
+
+
 # ==========================================
 # 7. HANDLER COMMAND TELEGRAM
 # ==========================================
@@ -800,6 +957,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• /cek — Jalankan verifikasi Inbox Cabang → Update Status Cabang → Inbox Pusat\n"
         "• /lanjut — Approve langsung antrean yang sudah ada di Update Status Cabang & Inbox Pusat\n"
         "• /antrean — Lihat daftar proposal pending di Inbox Cabang\n"
+        "• /okdirut — Cek status <b>OK Dirut</b> di Update Status Pusat (<code>/okdirut semua</code> untuk semua)\n"
         "• /detail <code>&lt;ID&gt;</code> — Kirim rincian & semua foto lampiran\n\n"
         "<b>Kontrol & Pengaturan:</b>\n"
         "• /mode <code>auto</code> — Otomatis approve 3 tahap jika AI menyatakan sesuai\n"
@@ -1284,6 +1442,21 @@ async def cmd_rekap(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await kirim_pesan_panjang(context.bot, ALLOWED_CHAT_ID, teks)
 
 
+async def cmd_okdirut(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_authorized(update):
+        return
+    tampilkan_semua = bool(context.args and context.args[0].strip().lower() in ("semua", "all"))
+    logger.info(f"[TELEGRAM] Perintah /okdirut diterima (semua={tampilkan_semua})...")
+    asyncio.create_task(
+        cek_status_ok_dirut(
+            context.bot,
+            ALLOWED_CHAT_ID,
+            is_manual=True,
+            tampilkan_semua=tampilkan_semua,
+        )
+    )
+
+
 # ==========================================
 # 8. HANDLER INLINE BUTTONS (CALLBACK)
 # ==========================================
@@ -1416,6 +1589,7 @@ async def scheduled_check(context: ContextTypes.DEFAULT_TYPE):
             return
 
     await proses_pengecekan_antrean(context.bot, ALLOWED_CHAT_ID, is_manual=False)
+    await cek_status_ok_dirut(context.bot, ALLOWED_CHAT_ID, is_manual=False, tampilkan_semua=False)
 
 
 async def post_init(application: Application):
@@ -1424,6 +1598,7 @@ async def post_init(application: Application):
             BotCommand("cek", "Cek & proses 3 tahap dari Inbox Cabang"),
             BotCommand("lanjut", "Proses antrean Update Status Cabang & Inbox Pusat"),
             BotCommand("antrean", "Lihat daftar proposal pending Inbox Cabang"),
+            BotCommand("okdirut", "Cek status OK Dirut di Update Status Pusat"),
             BotCommand("detail", "Ambil detail & foto lampiran proposal"),
             BotCommand("mode", "Ubah mode (auto / confirm / direct)"),
             BotCommand("status", "Cek status bot & konfigurasi"),
@@ -1506,6 +1681,7 @@ def main():
     app.add_handler(CommandHandler("cek", cmd_cek))
     app.add_handler(CommandHandler("lanjut", cmd_lanjut))
     app.add_handler(CommandHandler("antrean", cmd_antrean))
+    app.add_handler(CommandHandler("okdirut", cmd_okdirut))
     app.add_handler(CommandHandler("detail", cmd_detail))
     app.add_handler(CommandHandler("mode", cmd_mode))
     app.add_handler(CommandHandler("jadwal", cmd_jadwal))
