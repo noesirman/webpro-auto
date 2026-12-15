@@ -686,6 +686,81 @@ async def proses_pengecekan_antrean(bot, chat_id: str, is_manual: bool = False):
                     except Exception as e3:
                         logger.error(f"Gagal Tahap 3 (Inbox Pusat) ID #{pid}: {e3}")
 
+                # --- TAHAP 4: CEK ULANG UPDATE STATUS CABANG PASCA-TAHAP 3 ---
+                logger.info("[TAHAP 4] Mengecek ulang Update Status Cabang setelah Tahap 3...")
+                await navigasi_ke_menu(page, "/admin/updatestatuscabang")
+                sudah_cek_s4 = set()
+                antrean_s4_lanjut = []
+
+                while True:
+                    rows_s4 = await page.locator("div.rdt_TableBody div.rdt_TableRow").all()
+                    target_row_s4 = None
+                    rb_s4 = None
+
+                    for r in rows_s4:
+                        col3 = (await r.locator('[data-column-id="3"]').inner_text()).strip() if await r.locator('[data-column-id="3"]').count() > 0 else ""
+                        col1 = (await r.locator('[data-column-id="1"]').inner_text()).strip() if await r.locator('[data-column-id="1"]').count() > 0 else ""
+                        raw_rb_s4 = col3 if col3 and col3 != "-" else col1
+                        if not raw_rb_s4:
+                            continue
+                        norm_rb_s4 = normalize_rb(raw_rb_s4)
+                        if norm_rb_s4 in sudah_cek_s4:
+                            continue
+
+                        btn_pst = r.locator('button.btn-success:has-text("To PST")').first
+                        if await btn_pst.count() > 0:
+                            sudah_cek_s4.add(norm_rb_s4)
+                            if is_auto_mode or is_direct_mode:
+                                target_row_s4 = r
+                                rb_s4 = norm_rb_s4
+                                break
+                            else:
+                                antrean_s4_lanjut.append({
+                                    "rb": norm_rb_s4,
+                                    "status": "⏳ Menunggu To PST (Mode CONFIRM)",
+                                })
+
+                    if target_row_s4 and rb_s4:
+                        st_item = {"rb": rb_s4, "cabang": "❌ Gagal", "pusat": "⏳ Belum"}
+                        try:
+                            btn_pst = target_row_s4.locator('button.btn-success:has-text("To PST")').first
+                            await btn_pst.scroll_into_view_if_needed()
+                            await btn_pst.click()
+                            confirm_btn = page.locator('button.cm-btn--confirm:has-text("Ya, Kirim")').first
+                            await confirm_btn.wait_for(state="visible", timeout=8000)
+                            await confirm_btn.click()
+                            await page.wait_for_timeout(1500)
+                            st_item["cabang"] = "✅ To PST"
+                            logger.info(f"[TAHAP 4] Update Status Cabang {rb_s4} -> To PST berhasil.")
+                        except Exception as e_s4:
+                            logger.error(f"[TAHAP 4] Gagal To PST {rb_s4}: {e_s4}")
+                        antrean_s4_lanjut.append(st_item)
+                        continue
+
+                    next_btn = page.locator("#pagination-next-page")
+                    if await next_btn.is_visible() and not await next_btn.is_disabled():
+                        await next_btn.click()
+                        await page.wait_for_timeout(1000)
+                    else:
+                        break
+
+                if (is_auto_mode or is_direct_mode) and any(x.get("cabang") == "✅ To PST" for x in antrean_s4_lanjut):
+                    for st_item in antrean_s4_lanjut:
+                        if st_item.get("cabang") != "✅ To PST":
+                            continue
+                        rb_target = st_item["rb"]
+                        try:
+                            ok_p = await proses_tahap3_inbox_pusat(page, rb_target)
+                            if ok_p:
+                                st_item["pusat"] = "✅ Accept"
+                                record_recap(state, "accepted", f"{rb_target} (Susulan Pasca-Tahap 3)")
+                                logger.info(f"[TAHAP 4] Inbox Pusat {rb_target} -> Accept berhasil.")
+                            else:
+                                st_item["pusat"] = "⚠️ Belum muncul di Pusat"
+                        except Exception as e_p4:
+                            st_item["pusat"] = "❌ Gagal"
+                            logger.error(f"[TAHAP 4] Gagal Inbox Pusat {rb_target}: {e_p4}")
+
                 await browser.close()
 
             # --- KIRIM LAPORAN KE TELEGRAM ---
@@ -784,9 +859,29 @@ async def proses_pengecekan_antrean(bot, chat_id: str, is_manual: bool = False):
             state["last_queue_count"] = sisa_rows_cabang
             save_state(state)
 
+            s4_lines = []
+            for x in antrean_s4_lanjut:
+                if is_auto_mode or is_direct_mode:
+                    s4_lines.append(
+                        f"• <code>{html.escape(x['rb'])}</code> | Cabang: {x['cabang']} | Pusat: {x['pusat']}"
+                    )
+                else:
+                    s4_lines.append(
+                        f"• <code>{html.escape(x['rb'])}</code> — {x['status']}"
+                    )
+
             if is_manual:
+                s4_block = (
+                    "\n\n<b>Cek Pasca-Tahap 3 (Update Status Cabang):</b>\n" + "\n".join(s4_lines)
+                    if s4_lines
+                    else "\n\n<b>Cek Pasca-Tahap 3 (Update Status Cabang):</b>\n• ✅ Bersih (0 antrean To PST tersisa)"
+                )
                 if total_diproses == 0:
-                    await bot.send_message(chat_id=chat_id, text="✨ Tidak ada proposal baru di Inbox Cabang.")
+                    await kirim_pesan_panjang(
+                        bot,
+                        chat_id,
+                        f"✨ Tidak ada proposal baru di Inbox Cabang.{s4_block}",
+                    )
                 else:
                     detail_rb_block = "\n\n<b>Status per Nomor RB:</b>\n" + "\n".join(rb_summary_lines)
                     await kirim_pesan_panjang(
@@ -798,8 +893,15 @@ async def proses_pengecekan_antrean(bot, chat_id: str, is_manual: bool = False):
                             f"• Selesai Penuh (s.d. Inbox Pusat): <b>{total_selesai_3tahap}</b>\n"
                             f"• Menunggu / Tertahan: <b>{total_tertahan}</b>"
                             f"{detail_rb_block}"
+                            f"{s4_block}"
                         ),
                     )
+            elif s4_lines:
+                await kirim_pesan_panjang(
+                    bot,
+                    chat_id,
+                    "🔄 <b>Cek Otomatis Update Status Cabang (Pasca-Tahap 3)</b>\n" + "\n".join(s4_lines),
+                )
 
         except Exception as e:
             logger.exception("Error fatal saat pengecekan antrean:")
