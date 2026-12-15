@@ -91,6 +91,7 @@ def load_state() -> dict:
         "ignored_ids": [],
         "notified_ids": [],
         "notified_ok_dirut": [],
+        "pending_close_pusat": [],
         "pending_stage2": [],
         "pending_stage3": [],
         "last_run": "-",
@@ -126,21 +127,42 @@ def normalize_rb(raw_id: str) -> str:
     return clean if clean.upper().startswith("RB-") else f"RB-{clean}"
 
 
-async def kirim_pesan_panjang(bot, chat_id: str, text: str, parse_mode=ParseMode.HTML):
+async def kirim_pesan_panjang(
+    bot,
+    chat_id: str,
+    text: str,
+    parse_mode=ParseMode.HTML,
+    reply_markup=None,
+):
     if len(text) <= 4000:
-        await bot.send_message(chat_id=chat_id, text=text, parse_mode=parse_mode)
+        await bot.send_message(
+            chat_id=chat_id,
+            text=text,
+            parse_mode=parse_mode,
+            reply_markup=reply_markup,
+        )
         return
 
     lines = text.split("\n")
+    chunks = []
     chunk = ""
     for line in lines:
         if len(chunk) + len(line) + 1 > 3900:
-            await bot.send_message(chat_id=chat_id, text=chunk, parse_mode=parse_mode)
+            chunks.append(chunk)
             chunk = line
         else:
             chunk = f"{chunk}\n{line}" if chunk else line
     if chunk:
-        await bot.send_message(chat_id=chat_id, text=chunk, parse_mode=parse_mode)
+        chunks.append(chunk)
+
+    for idx, c in enumerate(chunks):
+        kb = reply_markup if idx == len(chunks) - 1 else None
+        await bot.send_message(
+            chat_id=chat_id,
+            text=c,
+            parse_mode=parse_mode,
+            reply_markup=kb,
+        )
 
 
 # ==========================================
@@ -945,6 +967,367 @@ async def cek_status_ok_dirut(
                 )
 
 
+async def _tunggu_baris_tabel(page, timeout_ms: int = 20000) -> int:
+    try:
+        await page.wait_for_selector(
+            "div.rdt_TableBody div.rdt_TableRow",
+            state="visible",
+            timeout=timeout_ms,
+        )
+    except Exception:
+        pass
+    await page.wait_for_timeout(1000)
+    return await page.locator("div.rdt_TableBody div.rdt_TableRow").count()
+
+
+async def _maksimalkan_rows_per_page(page):
+    per_page_select = page.locator('select[aria-label="Rows per page"]').first
+    if await per_page_select.count() > 0 and await per_page_select.is_visible():
+        options = await per_page_select.locator("option").all_inner_texts()
+        numeric_opts = [opt.strip() for opt in options if opt.strip().isdigit()]
+        if numeric_opts:
+            max_opt = max(numeric_opts, key=int)
+            await per_page_select.select_option(max_opt)
+            logger.info(f"[TABEL] Rows per page diubah ke {max_opt} baris.")
+            await _tunggu_baris_tabel(page, timeout_ms=15000)
+
+
+async def _tutup_dialog_batal(page, dialog):
+    btn_batal = dialog.locator('button:has-text("Batal")').first
+    if await btn_batal.count() > 0 and await btn_batal.is_visible():
+        await btn_batal.click()
+    else:
+        btn_x = dialog.locator("button.cm-close").first
+        if await btn_x.count() > 0:
+            await btn_x.click()
+    await dialog.wait_for(state="hidden", timeout=8000)
+    await page.wait_for_timeout(250)
+
+
+async def cek_kandidat_close_pusat(bot, chat_id: str):
+    if browser_lock.locked():
+        await bot.send_message(
+            chat_id=chat_id,
+            text="⏳ Bot sedang menjalankan pengecekan lain. Tunggu sebentar...",
+        )
+        return
+
+    async with browser_lock:
+        status_msg = await bot.send_message(
+            chat_id=chat_id,
+            text=(
+                "🔎 Memeriksa proposal di <b>Update Status Pusat</b> yang aman untuk di-Close...\n"
+                "<i>(Mode simulasi: setiap dialog akan ditekan Batal terlebih dahulu sampai Anda konfirmasi)</i>"
+            ),
+            parse_mode=ParseMode.HTML,
+        )
+
+        kandidat_aman = []
+        total_dicek = 0
+        total_peringatan = 0
+        seen_keys = set()
+
+        try:
+            async with async_playwright() as p:
+                browser = await p.chromium.launch(
+                    headless=HEADLESS,
+                    args=["--no-sandbox", "--disable-dev-shm-usage"],
+                )
+                context = await browser.new_context(viewport={"width": 1440, "height": 900})
+                page = await context.new_page()
+
+                await login_portal(page)
+                await navigasi_ke_menu(page, "/admin/updatestatuspusat")
+                await _tunggu_baris_tabel(page, timeout_ms=25000)
+                await _maksimalkan_rows_per_page(page)
+
+                halaman = 1
+                while True:
+                    row_count = await _tunggu_baris_tabel(page, timeout_ms=15000)
+                    logger.info(f"[CEK CLOSE] Halaman {halaman}: ditemukan {row_count} baris.")
+
+                    for idx in range(row_count):
+                        r = page.locator("div.rdt_TableBody div.rdt_TableRow").nth(idx)
+                        close_btn = r.locator(
+                            '[data-column-id="12"] button, button:has-text("Close")'
+                        ).first
+                        if await close_btn.count() == 0 or await close_btn.is_disabled():
+                            continue
+
+                        reg1 = await _get_cell_text(r, 2)
+                        reg2 = await _get_cell_text(r, 3)
+                        no_proposal = await _get_cell_text(r, 4) or "-"
+                        bu = await _get_cell_text(r, 5) or "-"
+                        tanggal = await _get_cell_text(r, 6) or "-"
+                        judul = await _get_cell_text(r, 7) or "-"
+                        status_val = await _get_cell_text(r, 9) or "-"
+
+                        raw_rb = reg2 if reg2 and reg2 != "-" else (reg1 if reg1 and reg1 != "-" else "-")
+                        no_rb = normalize_rb(raw_rb) if raw_rb != "-" else "-"
+                        unique_key = f"{no_rb}|{no_proposal}"
+
+                        if unique_key in seen_keys:
+                            continue
+                        seen_keys.add(unique_key)
+                        total_dicek += 1
+
+                        await close_btn.scroll_into_view_if_needed()
+                        await close_btn.click()
+
+                        dialog = page.locator("div.cm-dialog").first
+                        await dialog.wait_for(state="visible", timeout=8000)
+
+                        title_text = ""
+                        if await dialog.locator(".cm-title").count() > 0:
+                            title_text = (await dialog.locator(".cm-title").inner_text()).strip()
+
+                        btn_ya_close = dialog.locator('button:has-text("Ya, Close")').first
+                        btn_ya_tetap = dialog.locator('button:has-text("Ya, Tetap Close")').first
+
+                        is_aman = (
+                            "konfirmasi aksi" in title_text.lower()
+                            and await btn_ya_close.count() > 0
+                            and await btn_ya_tetap.count() == 0
+                        )
+
+                        await _tutup_dialog_batal(page, dialog)
+
+                        if is_aman:
+                            kandidat_aman.append({
+                                "unique_key": unique_key,
+                                "no_rb": no_rb,
+                                "no_proposal": no_proposal,
+                                "bu": bu,
+                                "tanggal": tanggal,
+                                "judul": judul,
+                                "status": status_val,
+                            })
+                            logger.info(f"[CEK CLOSE] {no_rb} ({no_proposal}) -> AMAN (Konfirmasi Aksi)")
+                        else:
+                            total_peringatan += 1
+
+                        if total_dicek % 25 == 0:
+                            try:
+                                await status_msg.edit_text(
+                                    f"🔎 Memeriksa <b>Update Status Pusat</b> (Halaman {halaman})...\n"
+                                    f"• Diperiksa: <b>{total_dicek}</b> baris\n"
+                                    f"• Aman di-Close sementara: <b>{len(kandidat_aman)}</b> proposal",
+                                    parse_mode=ParseMode.HTML,
+                                )
+                            except Exception:
+                                pass
+
+                    next_btn = page.locator("#pagination-next-page")
+                    if await next_btn.is_visible() and not await next_btn.is_disabled():
+                        await next_btn.click()
+                        await page.wait_for_timeout(1200)
+                        halaman += 1
+                    else:
+                        break
+
+                await browser.close()
+
+            state = load_state()
+            state["pending_close_pusat"] = kandidat_aman
+            save_state(state)
+
+            try:
+                await status_msg.delete()
+            except Exception:
+                pass
+
+            if not kandidat_aman:
+                await bot.send_message(
+                    chat_id=chat_id,
+                    text=(
+                        f"ℹ️ <b>Hasil Pengecekan Close — Update Status Pusat</b>\n"
+                        f"━━━━━━━━━━━━━━━━━━━━\n"
+                        f"• Total baris diperiksa: <b>{total_dicek}</b>\n"
+                        f"• Aman untuk di-Close: <b>0</b> proposal\n"
+                        f"• Peringatan Status (belum lengkap): <b>{total_peringatan}</b> proposal"
+                    ),
+                    parse_mode=ParseMode.HTML,
+                )
+                return
+
+            lines = [
+                f"📋 <b>Daftar Proposal Aman untuk di-Close ({len(kandidat_aman)} Proposal)</b>",
+                f"<i>Diperiksa: {total_dicek} baris | Peringatan Status dilewati: {total_peringatan}</i>",
+                "━━━━━━━━━━━━━━━━━━━━",
+            ]
+            for idx, item in enumerate(kandidat_aman, start=1):
+                lines.append(
+                    f"{idx}. <code>{html.escape(item['no_rb'])}</code> | <b>{html.escape(item['bu'])}</b> ({html.escape(item['tanggal'])})\n"
+                    f"   No: <code>{html.escape(item['no_proposal'])}</code> | Status: <b>{html.escape(item['status'])}</b>\n"
+                    f"   <i>{html.escape(item['judul'][:130])}</i>"
+                )
+
+            lines.append("\n⚠️ <i>Klik tombol di bawah untuk mengeksekusi Close pada daftar di atas:</i>")
+
+            keyboard = InlineKeyboardMarkup([
+                [
+                    InlineKeyboardButton(
+                        f"✅ Ya, Close Semua ({len(kandidat_aman)} Proposal)",
+                        callback_data="close:exec",
+                    ),
+                    InlineKeyboardButton("❌ Batal", callback_data="close:cancel"),
+                ]
+            ])
+
+            await kirim_pesan_panjang(
+                bot,
+                chat_id,
+                "\n".join(lines),
+                reply_markup=keyboard,
+            )
+
+        except Exception as e:
+            logger.exception("Error saat simulasi cek Close Update Status Pusat:")
+            await bot.send_message(
+                chat_id=chat_id,
+                text=f"❌ Gagal memeriksa kandidat Close:\n<code>{html.escape(str(e))}</code>",
+                parse_mode=ParseMode.HTML,
+            )
+
+async def eksekusi_close_pusat(bot, chat_id: str):
+    if browser_lock.locked():
+        await bot.send_message(
+            chat_id=chat_id,
+            text="⏳ Bot sedang sibuk, silakan coba konfirmasi Close beberapa detik lagi.",
+        )
+        return
+
+    async with browser_lock:
+        state = load_state()
+        pending_list = state.get("pending_close_pusat", [])
+        if not pending_list:
+            await bot.send_message(
+                chat_id=chat_id,
+                text="ℹ️ Tidak ada daftar proposal menunggu konfirmasi Close. Jalankan /cekclose terlebih dahulu.",
+            )
+            return
+
+        target_map = {item["unique_key"]: item for item in pending_list}
+        await bot.send_message(
+            chat_id=chat_id,
+            text=f"⚙️ Mengeksekusi <b>Close</b> untuk <b>{len(pending_list)}</b> proposal terkonfirmasi...",
+            parse_mode=ParseMode.HTML,
+        )
+
+        hasil_eksekusi = []
+        sudah_diproses = set()
+        berhasil_count = 0
+
+        try:
+            async with async_playwright() as p:
+                browser = await p.chromium.launch(
+                    headless=HEADLESS,
+                    args=["--no-sandbox", "--disable-dev-shm-usage"],
+                )
+                context = await browser.new_context(viewport={"width": 1440, "height": 900})
+                page = await context.new_page()
+
+                await login_portal(page)
+                await navigasi_ke_menu(page, "/admin/updatestatuspusat")
+                await _tunggu_baris_tabel(page, timeout_ms=25000)
+                await _maksimalkan_rows_per_page(page)
+
+                while True:
+                    rows = await page.locator("div.rdt_TableBody div.rdt_TableRow").all()
+                    target_row = None
+                    matched_item = None
+
+                    for r in rows:
+                        reg1 = await _get_cell_text(r, 2)
+                        reg2 = await _get_cell_text(r, 3)
+                        no_proposal = await _get_cell_text(r, 4) or "-"
+                        raw_rb = reg2 if reg2 and reg2 != "-" else (reg1 if reg1 and reg1 != "-" else "-")
+                        no_rb = normalize_rb(raw_rb) if raw_rb != "-" else "-"
+                        ukey = f"{no_rb}|{no_proposal}"
+
+                        if ukey in target_map and ukey not in sudah_diproses:
+                            target_row = r
+                            matched_item = target_map[ukey]
+                            break
+
+                    if not target_row:
+                        next_btn = page.locator("#pagination-next-page")
+                        if await next_btn.is_visible() and not await next_btn.is_disabled():
+                            await next_btn.click()
+                            await page.wait_for_timeout(1200)
+                            continue
+                        break
+
+                    ukey = matched_item["unique_key"]
+                    no_rb = matched_item["no_rb"]
+                    sudah_diproses.add(ukey)
+
+                    try:
+                        close_btn = target_row.locator(
+                            '[data-column-id="12"] button:has-text("Close"), button:has-text("Close")'
+                        ).first
+                        await close_btn.scroll_into_view_if_needed()
+                        await close_btn.click()
+
+                        dialog = page.locator("div.cm-dialog").first
+                        await dialog.wait_for(state="visible", timeout=8000)
+
+                        title_text = ""
+                        if await dialog.locator(".cm-title").count() > 0:
+                            title_text = (await dialog.locator(".cm-title").inner_text()).strip()
+
+                        btn_ya_close = dialog.locator('button:has-text("Ya, Close")').first
+                        btn_ya_tetap = dialog.locator('button:has-text("Ya, Tetap Close")').first
+
+                        if (
+                            "konfirmasi aksi" in title_text.lower()
+                            and await btn_ya_close.count() > 0
+                            and await btn_ya_tetap.count() == 0
+                        ):
+                            await btn_ya_close.click()
+                            await dialog.wait_for(state="hidden", timeout=8000)
+                            await page.wait_for_timeout(1200)
+                            berhasil_count += 1
+                            hasil_eksekusi.append(f"• <code>{html.escape(no_rb)}</code> — ✅ Berhasil di-Close")
+                            logger.info(f"[CLOSE PUSAT] {no_rb} berhasil di-Close.")
+                        else:
+                            await _tutup_dialog_batal(page, dialog)
+                            hasil_eksekusi.append(
+                                f"• <code>{html.escape(no_rb)}</code> — ⚠️ Dilewati (muncul Peringatan Status)"
+                            )
+                            logger.warning(f"[CLOSE PUSAT] {no_rb} dilewati karena muncul Peringatan Status.")
+
+                    except Exception as err_row:
+                        hasil_eksekusi.append(f"• <code>{html.escape(no_rb)}</code> — ❌ Error: {html.escape(str(err_row)[:80])}")
+                        logger.error(f"[CLOSE PUSAT] Gagal Close {no_rb}: {err_row}")
+
+                await browser.close()
+
+            for ukey, item in target_map.items():
+                if ukey not in sudah_diproses:
+                    hasil_eksekusi.append(
+                        f"• <code>{html.escape(item['no_rb'])}</code> — ⚠️ Tidak ditemukan lagi di tabel"
+                    )
+
+            state["pending_close_pusat"] = []
+            save_state(state)
+
+            laporan_text = (
+                f"✅ <b>Eksekusi Close Update Status Pusat Selesai</b>\n"
+                f"• Berhasil di-Close: <b>{berhasil_count}</b> dari <b>{len(pending_list)}</b> proposal\n\n"
+                f"<b>Detail per Nomor RB:</b>\n" + "\n".join(hasil_eksekusi)
+            )
+            await kirim_pesan_panjang(bot, chat_id, laporan_text)
+
+        except Exception as e:
+            logger.exception("Error saat eksekusi Close Update Status Pusat:")
+            await bot.send_message(
+                chat_id=chat_id,
+                text=f"❌ Terjadi error saat eksekusi Close:\n<code>{html.escape(str(e))}</code>",
+                parse_mode=ParseMode.HTML,
+            )
+
+
 # ==========================================
 # 7. HANDLER COMMAND TELEGRAM
 # ==========================================
@@ -958,6 +1341,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• /lanjut — Approve langsung antrean yang sudah ada di Update Status Cabang & Inbox Pusat\n"
         "• /antrean — Lihat daftar proposal pending di Inbox Cabang\n"
         "• /okdirut — Cek status <b>OK Dirut</b> di Update Status Pusat (<code>/okdirut semua</code> untuk semua)\n"
+        "• /cekclose — Cek daftar proposal aman di-Close di Update Status Pusat (konfirmasi dulu)\n"
         "• /detail <code>&lt;ID&gt;</code> — Kirim rincian & semua foto lampiran\n\n"
         "<b>Kontrol & Pengaturan:</b>\n"
         "• /mode <code>auto</code> — Otomatis approve 3 tahap jika AI menyatakan sesuai\n"
@@ -1457,6 +1841,20 @@ async def cmd_okdirut(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+async def cmd_cekclose(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_authorized(update):
+        return
+    logger.info("[TELEGRAM] Perintah /cekclose diterima -> memulai simulasi cek Close...")
+    asyncio.create_task(cek_kandidat_close_pusat(context.bot, ALLOWED_CHAT_ID))
+
+
+async def cmd_close(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_authorized(update):
+        return
+    logger.info("[TELEGRAM] Perintah /close diterima -> mengeksekusi daftar Close terkonfirmasi...")
+    asyncio.create_task(eksekusi_close_pusat(context.bot, ALLOWED_CHAT_ID))
+
+
 # ==========================================
 # 8. HANDLER INLINE BUTTONS (CALLBACK)
 # ==========================================
@@ -1495,6 +1893,20 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await query.answer()
     action, row_id = query.data.split(":", 1)
+
+    if action == "close":
+        await query.edit_message_reply_markup(reply_markup=None)
+        if row_id == "exec":
+            asyncio.create_task(eksekusi_close_pusat(context.bot, ALLOWED_CHAT_ID))
+        else:
+            st = load_state()
+            st["pending_close_pusat"] = []
+            save_state(st)
+            await context.bot.send_message(
+                chat_id=ALLOWED_CHAT_ID,
+                text="❌ Eksekusi Close dibatalkan. Tidak ada proposal yang di-Close.",
+            )
+        return
     rb_code = normalize_rb(row_id)
     state = load_state()
 
@@ -1599,6 +2011,7 @@ async def post_init(application: Application):
             BotCommand("lanjut", "Proses antrean Update Status Cabang & Inbox Pusat"),
             BotCommand("antrean", "Lihat daftar proposal pending Inbox Cabang"),
             BotCommand("okdirut", "Cek status OK Dirut di Update Status Pusat"),
+            BotCommand("cekclose", "Cek daftar aman di-Close di Update Status Pusat"),
             BotCommand("detail", "Ambil detail & foto lampiran proposal"),
             BotCommand("mode", "Ubah mode (auto / confirm / direct)"),
             BotCommand("status", "Cek status bot & konfigurasi"),
@@ -1682,6 +2095,8 @@ def main():
     app.add_handler(CommandHandler("lanjut", cmd_lanjut))
     app.add_handler(CommandHandler("antrean", cmd_antrean))
     app.add_handler(CommandHandler("okdirut", cmd_okdirut))
+    app.add_handler(CommandHandler("cekclose", cmd_cekclose))
+    app.add_handler(CommandHandler("close", cmd_close))
     app.add_handler(CommandHandler("detail", cmd_detail))
     app.add_handler(CommandHandler("mode", cmd_mode))
     app.add_handler(CommandHandler("jadwal", cmd_jadwal))
