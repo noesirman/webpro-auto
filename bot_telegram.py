@@ -917,7 +917,10 @@ async def _get_cell_text(row, col_id: int) -> str:
     cell = row.locator(f'[data-column-id="{col_id}"]').first
     if await cell.count() == 0:
         return ""
-    return " ".join((await cell.inner_text()).split())
+    txt = await cell.inner_text()
+    if not txt or not txt.strip():
+        txt = await cell.text_content() or ""
+    return " ".join(txt.split())
 
 
 async def cek_status_ok_dirut(
@@ -937,10 +940,11 @@ async def cek_status_ok_dirut(
     async with browser_lock:
         state = load_state()
         notified_ok = set(state.get("notified_ok_dirut", []))
+        status_msg = None
 
         if is_manual:
             mode_lbl = "Semua Data" if tampilkan_semua else "Update Baru"
-            await bot.send_message(
+            status_msg = await bot.send_message(
                 chat_id=chat_id,
                 text=f"🔎 Memindai <b>Update Status Pusat</b> untuk status <b>OK Dirut</b> ({mode_lbl})...",
                 parse_mode=ParseMode.HTML,
@@ -961,26 +965,28 @@ async def cek_status_ok_dirut(
 
                 await login_portal(page)
                 await navigasi_ke_menu(page, "/admin/updatestatuspusat")
+                await _tunggu_baris_tabel(page, timeout_ms=25000)
+                await _maksimalkan_rows_per_page(page)
 
-                # Maksimalkan jumlah baris per halaman jika dropdown tersedia
-                per_page_select = page.locator('select[aria-label="Rows per page"]').first
-                if await per_page_select.count() > 0 and await per_page_select.is_visible():
-                    options = await per_page_select.locator("option").all_inner_texts()
-                    numeric_opts = [opt.strip() for opt in options if opt.strip().isdigit()]
-                    if numeric_opts:
-                        max_opt = max(numeric_opts, key=int)
-                        await per_page_select.select_option(max_opt)
-                        await page.wait_for_timeout(1500)
-
+                halaman = 1
                 while True:
-                    rows = await page.locator("div.rdt_TableBody div.rdt_TableRow").all()
-                    for r in rows:
+                    row_count = await _tunggu_baris_tabel(page, timeout_ms=15000)
+                    logger.info(f"[OK DIRUT] Halaman {halaman}: terbaca {row_count} baris.")
+
+                    for idx in range(row_count):
+                        r = page.locator("div.rdt_TableBody div.rdt_TableRow").nth(idx)
                         status_val = await _get_cell_text(r, 9)
-                        if not status_val:
+                        row_full_text = " ".join(((await r.text_content()) or "").split())
+
+                        if not status_val and not row_full_text:
                             continue
 
                         total_dipindai += 1
-                        if "ok dirut" not in status_val.lower():
+                        is_ok_dirut = (
+                            "ok dirut" in status_val.lower()
+                            or "ok dirut" in row_full_text.lower()
+                        )
+                        if not is_ok_dirut:
                             continue
 
                         reg1 = await _get_cell_text(r, 2)
@@ -989,6 +995,7 @@ async def cek_status_ok_dirut(
                         bu = await _get_cell_text(r, 5) or "-"
                         tanggal = await _get_cell_text(r, 6) or "-"
                         judul = await _get_cell_text(r, 7) or "-"
+                        status_final = status_val if status_val else "OK Dirut"
 
                         raw_rb = reg2 if reg2 and reg2 != "-" else (reg1 if reg1 and reg1 != "-" else "-")
                         no_rb = normalize_rb(raw_rb) if raw_rb != "-" else "-"
@@ -1005,17 +1012,34 @@ async def cek_status_ok_dirut(
                             "bu": bu,
                             "tanggal": tanggal,
                             "judul": judul,
-                            "status": status_val,
+                            "status": status_final,
                         })
+
+                    if status_msg:
+                        try:
+                            await status_msg.edit_text(
+                                f"🔎 Memindai <b>Update Status Pusat</b> (Halaman {halaman})...\n"
+                                f"• Dipindai: <b>{total_dipindai}</b> baris | Ditemukan OK Dirut: <b>{len(hasil_ok_dirut)}</b>",
+                                parse_mode=ParseMode.HTML,
+                            )
+                        except Exception:
+                            pass
 
                     next_btn = page.locator("#pagination-next-page")
                     if await next_btn.is_visible() and not await next_btn.is_disabled():
                         await next_btn.click()
                         await page.wait_for_timeout(1200)
+                        halaman += 1
                     else:
                         break
 
                 await browser.close()
+
+            if status_msg:
+                try:
+                    await status_msg.delete()
+                except Exception:
+                    pass
 
             item_kirim = []
             for item in hasil_ok_dirut:
@@ -1067,7 +1091,6 @@ async def cek_status_ok_dirut(
                     text=f"❌ Gagal memeriksa Update Status Pusat:\n<code>{html.escape(str(e))}</code>",
                     parse_mode=ParseMode.HTML,
                 )
-
 
 async def _tunggu_baris_tabel(page, timeout_ms: int = 20000) -> int:
     try:
