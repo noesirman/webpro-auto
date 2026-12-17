@@ -94,6 +94,8 @@ def load_state() -> dict:
         "notified_ok_dirut": [],
         "pending_close_pusat": [],
         "okdirut_safe_close": [],
+        "cekclose_time": "01:00",
+        "cekclose_enabled": True,
         "pending_stage2": [],
         "pending_stage3": [],
         "last_run": "-",
@@ -1434,8 +1436,8 @@ async def _tutup_dialog_batal(page, dialog):
     await page.wait_for_timeout(250)
 
 
-async def cek_kandidat_close_pusat(bot, chat_id: str):
-    if browser_lock.locked():
+async def cek_kandidat_close_pusat(bot, chat_id: str, is_manual: bool = True):
+    if browser_lock.locked() and is_manual:
         await bot.send_message(
             chat_id=chat_id,
             text="⏳ Bot sedang menjalankan pengecekan lain. Tunggu sebentar...",
@@ -1443,14 +1445,16 @@ async def cek_kandidat_close_pusat(bot, chat_id: str):
         return
 
     async with browser_lock:
-        status_msg = await bot.send_message(
-            chat_id=chat_id,
-            text=(
-                "🔎 Memeriksa proposal di <b>Update Status Pusat</b> yang aman untuk di-Close...\n"
-                "<i>(Mode simulasi: setiap dialog akan ditekan Batal terlebih dahulu sampai Anda konfirmasi)</i>"
-            ),
-            parse_mode=ParseMode.HTML,
-        )
+        status_msg = None
+        if is_manual:
+            status_msg = await bot.send_message(
+                chat_id=chat_id,
+                text=(
+                    "🔎 Memeriksa proposal di <b>Update Status Pusat</b> yang aman untuk di-Close...\n"
+                    "<i>(Mode simulasi: setiap dialog akan ditekan Batal terlebih dahulu sampai Anda konfirmasi)</i>"
+                ),
+                parse_mode=ParseMode.HTML,
+            )
 
         kandidat_aman = []
         total_dicek = 0
@@ -1536,7 +1540,7 @@ async def cek_kandidat_close_pusat(bot, chat_id: str):
                         else:
                             total_peringatan += 1
 
-                        if total_dicek % 25 == 0:
+                        if status_msg and total_dicek % 25 == 0:
                             try:
                                 await status_msg.edit_text(
                                     f"🔎 Memeriksa <b>Update Status Pusat</b> (Halaman {halaman})...\n"
@@ -1561,27 +1565,32 @@ async def cek_kandidat_close_pusat(bot, chat_id: str):
             state["pending_close_pusat"] = kandidat_aman
             save_state(state)
 
-            try:
-                await status_msg.delete()
-            except Exception:
-                pass
+            if status_msg:
+                try:
+                    await status_msg.delete()
+                except Exception:
+                    pass
 
             if not kandidat_aman:
-                await bot.send_message(
-                    chat_id=chat_id,
-                    text=(
-                        f"ℹ️ <b>Hasil Pengecekan Close — Update Status Pusat</b>\n"
-                        f"━━━━━━━━━━━━━━━━━━━━\n"
-                        f"• Total baris diperiksa: <b>{total_dicek}</b>\n"
-                        f"• Aman untuk di-Close: <b>0</b> proposal\n"
-                        f"• Peringatan Status (belum lengkap): <b>{total_peringatan}</b> proposal"
-                    ),
-                    parse_mode=ParseMode.HTML,
-                )
+                if is_manual:
+                    await bot.send_message(
+                        chat_id=chat_id,
+                        text=(
+                            f"ℹ️ <b>Hasil Pengecekan Close — Update Status Pusat</b>\n"
+                            f"━━━━━━━━━━━━━━━━━━━━\n"
+                            f"• Total baris diperiksa: <b>{total_dicek}</b>\n"
+                            f"• Aman untuk di-Close: <b>0</b> proposal\n"
+                            f"• Peringatan Status (belum lengkap): <b>{total_peringatan}</b> proposal"
+                        ),
+                        parse_mode=ParseMode.HTML,
+                    )
+                else:
+                    logger.info(f"[JADWAL CEKCLOSE] Selesai ({total_dicek} baris): 0 proposal aman untuk di-Close.")
                 return
 
+            sumber_tag = "" if is_manual else " <i>(Jadwal Otomatis)</i>"
             lines = [
-                f"📋 <b>Daftar Proposal Aman untuk di-Close ({len(kandidat_aman)} Proposal)</b>",
+                f"📋 <b>Daftar Proposal Aman untuk di-Close ({len(kandidat_aman)} Proposal)</b>{sumber_tag}",
                 f"<i>Diperiksa: {total_dicek} baris | Peringatan Status dilewati: {total_peringatan}</i>",
                 "━━━━━━━━━━━━━━━━━━━━",
             ]
@@ -2144,21 +2153,73 @@ async def cmd_jadwal(update: Update, context: ContextTypes.DEFAULT_TYPE):
     state = load_state()
     interval_now = int(state.get("interval_minutes", CHECK_INTERVAL_MINUTES))
     work_only_now = bool(state.get("work_hours_only", WORK_HOURS_ONLY))
+    cc_time_now = state.get("cekclose_time", "01:00")
+    cc_enabled_now = bool(state.get("cekclose_enabled", True))
 
     if not context.args:
         status_str = "⏸️ Dijeda (Paused)" if state.get("paused") else "▶️ Aktif"
         jam_str = "Senin–Jumat 08:00–18:00 WIB" if work_only_now else "24 Jam (Setiap Hari)"
+        cc_str = f"▶️ Setiap hari pukul <b>{cc_time_now} WIB</b>" if cc_enabled_now else "⏸️ Nonaktif"
         await update.message.reply_text(
             f"⏰ <b>Pengaturan Jadwal Otomatis</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"• <b>Status:</b> {status_str}\n"
+            f"• <b>Status Cek Antrean:</b> {status_str}\n"
             f"• <b>Interval Cek:</b> Tiap <b>{interval_now} menit</b>\n"
-            f"• <b>Jam Operasional:</b> {jam_str}\n\n"
+            f"• <b>Jam Operasional:</b> {jam_str}\n"
+            f"• <b>Jadwal /cekclose Harian:</b> {cc_str}\n\n"
             f"<b>Cara Ubah Jadwal:</b>\n"
-            f"• <code>/jadwal 30</code> — Cek otomatis tiap 30 menit\n"
-            f"• <code>/jadwal 60</code> — Cek otomatis tiap 60 menit (1 jam)\n"
-            f"• <code>/jadwal jamkerja</code> — Aktif hanya Senin–Jumat 08:00–18:00 WIB\n"
-            f"• <code>/jadwal 24jam</code> — Aktif 24 jam penuh setiap hari",
+            f"• <code>/jadwal 30</code> — Cek antrean tiap 30 menit\n"
+            f"• <code>/jadwal jamkerja</code> — Aktif Senin–Jumat 08:00–18:00 WIB\n"
+            f"• <code>/jadwal 24jam</code> — Aktif 24 jam penuh setiap hari\n"
+            f"• <code>/jadwal cekclose 01:00</code> — Atur jam harian /cekclose\n"
+            f"• <code>/jadwal cekclose off</code> / <code>on</code> — Matikan/nyalakan jadwal /cekclose",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    arg = context.args[0].strip().lower()
+
+    if arg == "cekclose":
+        sub_arg = context.args[1].strip().lower() if len(context.args) > 1 else ""
+        if sub_arg == "off":
+            state["cekclose_enabled"] = False
+            save_state(state)
+            await update.message.reply_text("⏸️ Jadwal harian <b>/cekclose</b> dinonaktifkan.", parse_mode=ParseMode.HTML)
+            return
+        if sub_arg == "on":
+            state["cekclose_enabled"] = True
+            save_state(state)
+            await update.message.reply_text(
+                f"▶️ Jadwal harian <b>/cekclose</b> diaktifkan kembali (pukul <b>{cc_time_now} WIB</b>).",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        if ":" in sub_arg:
+            parts = sub_arg.split(":", 1)
+            if parts[0].isdigit() and parts[1].isdigit():
+                hh, mm = int(parts[0]), int(parts[1])
+                if 0 <= hh <= 23 and 0 <= mm <= 59:
+                    formatted_t = f"{hh:02d}:{mm:02d}"
+                    state["cekclose_time"] = formatted_t
+                    state["cekclose_enabled"] = True
+                    save_state(state)
+
+                    for job in context.job_queue.get_jobs_by_name("daily_cekclose_job"):
+                        job.schedule_removal()
+
+                    context.job_queue.run_daily(
+                        scheduled_cekclose,
+                        time=dt_time(hour=hh, minute=mm, tzinfo=WIB),
+                        name="daily_cekclose_job",
+                    )
+                    await update.message.reply_text(
+                        f"✅ Jadwal harian <b>/cekclose</b> diatur setiap hari pukul <b>{formatted_t} WIB</b>.",
+                        parse_mode=ParseMode.HTML,
+                    )
+                    return
+
+        await update.message.reply_text(
+            "⚠️ Format waktu tidak valid. Gunakan contoh <code>/jadwal cekclose 01:00</code> atau <code>/jadwal cekclose off</code>.",
             parse_mode=ParseMode.HTML,
         )
         return
@@ -2229,6 +2290,7 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"• <b>Alur:</b> Inbox Cabang → Update Status Cabang → Inbox Pusat\n"
         f"• <b>Jadwal Otomatis:</b> {status_jadwal}\n"
         f"• <b>Jam Operasional:</b> {jam_kerja}\n"
+        f"• <b>Jadwal /cekclose:</b> {'Setiap hari ' + state.get('cekclose_time', '01:00') + ' WIB' if state.get('cekclose_enabled', True) else 'Nonaktif'}\n"
         f"• <b>Mode Eksekusi:</b> <code>{state['mode'].upper()}</code>\n"
         f"• <b>Model Gemini:</b> <code>{html.escape(state['model'])}</code>\n"
         f"• <b>Cek Terakhir:</b> {html.escape(state['last_run'])}\n"
@@ -2601,6 +2663,15 @@ async def scheduled_check(context: ContextTypes.DEFAULT_TYPE):
     await cek_status_ok_dirut(context.bot, ALLOWED_CHAT_ID, is_manual=False, tampilkan_semua=False)
 
 
+async def scheduled_cekclose(context: ContextTypes.DEFAULT_TYPE):
+    state = load_state()
+    if not state.get("cekclose_enabled", True):
+        return
+    jam_cfg = state.get("cekclose_time", "01:00")
+    logger.info(f"[JADWAL CEKCLOSE] Menjalankan pengecekan harian /cekclose ({jam_cfg} WIB)...")
+    await cek_kandidat_close_pusat(context.bot, ALLOWED_CHAT_ID, is_manual=False)
+
+
 async def post_init(application: Application):
     await application.bot.set_my_commands(
         [
@@ -2633,7 +2704,8 @@ async def post_init(application: Application):
                 f"• <b>Waktu Mulai:</b> {waktu_wib}\n"
                 f"• <b>Mode Aktif:</b> <code>{state['mode'].upper()}</code>\n"
                 f"• <b>Model AI:</b> <code>{html.escape(state['model'])}</code>\n"
-                f"• <b>Jadwal Cek:</b> {jadwal_str}"
+                f"• <b>Jadwal Cek:</b> {jadwal_str}\n"
+                f"• <b>Jadwal /cekclose:</b> {'Setiap hari ' + state.get('cekclose_time', '01:00') + ' WIB' if state.get('cekclose_enabled', True) else 'Nonaktif'}"
             ),
             parse_mode=ParseMode.HTML,
         )
@@ -2713,6 +2785,14 @@ def main():
         interval=init_interval * 60,
         first=15,
         name="auto_check_job",
+    )
+
+    cekclose_time_str = init_state.get("cekclose_time", "01:00")
+    cc_hour, cc_minute = map(int, cekclose_time_str.split(":"))
+    app.job_queue.run_daily(
+        scheduled_cekclose,
+        time=dt_time(hour=cc_hour, minute=cc_minute, tzinfo=WIB),
+        name="daily_cekclose_job",
     )
 
     logger.info("====================================================")
