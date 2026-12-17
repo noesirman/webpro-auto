@@ -92,6 +92,7 @@ def load_state() -> dict:
         "notified_ids": [],
         "notified_ok_dirut": [],
         "pending_close_pusat": [],
+        "okdirut_safe_close": [],
         "pending_stage2": [],
         "pending_stage3": [],
         "last_run": "-",
@@ -943,14 +944,18 @@ async def cek_status_ok_dirut(
         status_msg = None
 
         if is_manual:
-            mode_lbl = "Semua Data" if tampilkan_semua else "Update Baru"
             status_msg = await bot.send_message(
                 chat_id=chat_id,
-                text=f"🔎 Memindai <b>Update Status Pusat</b> untuk status <b>OK Dirut</b> ({mode_lbl})...",
+                text=(
+                    "🔎 Memindai <b>Update Status Pusat</b> untuk status <b>OK Dirut</b> "
+                    "dan mengecek kesiapan <b>Close</b>..."
+                ),
                 parse_mode=ParseMode.HTML,
             )
 
-        hasil_ok_dirut = []
+        semua_ok_dirut = []
+        aman_close = []
+        belum_aman_close = []
         total_dipindai = 0
         seen_keys = set()
 
@@ -1005,7 +1010,39 @@ async def cek_status_ok_dirut(
                             continue
                         seen_keys.add(unique_key)
 
-                        hasil_ok_dirut.append({
+                        close_btn = r.locator(
+                            '[data-column-id="12"] button, button:has-text("Close")'
+                        ).first
+
+                        is_aman = False
+                        ket_dialog = "Tombol Close tidak tersedia"
+
+                        if await close_btn.count() > 0 and not await close_btn.is_disabled():
+                            await close_btn.scroll_into_view_if_needed()
+                            await close_btn.click()
+
+                            dialog = page.locator("div.cm-dialog").first
+                            await dialog.wait_for(state="visible", timeout=8000)
+
+                            title_text = ""
+                            if await dialog.locator(".cm-title").count() > 0:
+                                title_text = (await dialog.locator(".cm-title").inner_text()).strip()
+
+                            btn_ya_close = dialog.locator('button:has-text("Ya, Close")').first
+                            btn_ya_tetap = dialog.locator('button:has-text("Ya, Tetap Close")').first
+
+                            is_aman = (
+                                "konfirmasi aksi" in title_text.lower()
+                                and await btn_ya_close.count() > 0
+                                and await btn_ya_tetap.count() == 0
+                            )
+                            ket_dialog = title_text if title_text else ("Konfirmasi Aksi" if is_aman else "Peringatan Status")
+
+                            # Selalu tekan Batal pada tahap pengecekan
+                            await _tutup_dialog_batal(page, dialog)
+
+                        item_obj = {
+                            "short_id": f"od{len(aman_close) + 1}",
                             "unique_key": unique_key,
                             "no_rb": no_rb,
                             "no_proposal": no_proposal,
@@ -1013,13 +1050,24 @@ async def cek_status_ok_dirut(
                             "tanggal": tanggal,
                             "judul": judul,
                             "status": status_final,
-                        })
+                            "is_aman": is_aman,
+                            "ket_dialog": ket_dialog,
+                        }
+                        semua_ok_dirut.append(item_obj)
+
+                        if is_aman:
+                            aman_close.append(item_obj)
+                            logger.info(f"[OK DIRUT] {no_rb} ({no_proposal}) -> AMAN DI-CLOSE")
+                        else:
+                            belum_aman_close.append(item_obj)
+                            logger.info(f"[OK DIRUT] {no_rb} ({no_proposal}) -> BELUM AMAN ({ket_dialog})")
 
                     if status_msg:
                         try:
                             await status_msg.edit_text(
                                 f"🔎 Memindai <b>Update Status Pusat</b> (Halaman {halaman})...\n"
-                                f"• Dipindai: <b>{total_dipindai}</b> baris | Ditemukan OK Dirut: <b>{len(hasil_ok_dirut)}</b>",
+                                f"• Dipindai: <b>{total_dipindai}</b> baris | OK Dirut: <b>{len(semua_ok_dirut)}</b> "
+                                f"(Aman Close: <b>{len(aman_close)}</b>)",
                                 parse_mode=ParseMode.HTML,
                             )
                         except Exception:
@@ -1041,47 +1089,102 @@ async def cek_status_ok_dirut(
                 except Exception:
                     pass
 
-            item_kirim = []
-            for item in hasil_ok_dirut:
-                key = item["unique_key"]
-                if tampilkan_semua or key not in notified_ok:
-                    item_kirim.append(item)
-                notified_ok.add(key)
+            baru_ditemukan = [x for x in semua_ok_dirut if x["unique_key"] not in notified_ok]
+            for x in semua_ok_dirut:
+                notified_ok.add(x["unique_key"])
 
             state["notified_ok_dirut"] = sorted(notified_ok)
+            state["okdirut_safe_close"] = aman_close
             save_state(state)
 
-            if not item_kirim:
+            if not is_manual and not baru_ditemukan:
+                return
+
+            if not semua_ok_dirut:
                 if is_manual:
                     await bot.send_message(
                         chat_id=chat_id,
                         text=(
-                            f"✨ Tidak ada proposal berstatus <b>OK Dirut</b> baru di Update Status Pusat "
-                            f"(total dipindai: {total_dipindai} baris, total OK Dirut aktif: {len(hasil_ok_dirut)}).\n\n"
-                            f"💡 <i>Kirim <code>/okdirut semua</code> untuk melihat seluruh daftar OK Dirut aktif.</i>"
+                            f"✨ Tidak ada proposal berstatus <b>OK Dirut</b> di Update Status Pusat "
+                            f"(total dipindai: <b>{total_dipindai}</b> baris)."
                         ),
                         parse_mode=ParseMode.HTML,
                     )
                 return
 
             waktu_wib = datetime.now(WIB).strftime("%d %b %Y, %H:%M WIB")
-            label_mode = "Semua Daftar Aktif" if tampilkan_semua else "Update Baru"
-            lines = [
-                f"📌 <b>Update Status Pusat — OK Dirut ({label_mode})</b>",
+            summary_lines = [
+                f"📌 <b>Hasil Cek Update Status Pusat — OK Dirut</b>",
                 f"<i>Waktu Cek: {waktu_wib} | Dipindai: {total_dipindai} baris</i>",
-                f"Ditemukan: <b>{len(item_kirim)}</b> proposal",
-                "━━━━━━━━━━━━━━━━━━━━",
+                f"━━━━━━━━━━━━━━━━━━━━",
+                f"• Total <b>OK Dirut</b> aktif: <b>{len(semua_ok_dirut)}</b> proposal",
+                f"• ✅ <b>Aman untuk di-Close:</b> <b>{len(aman_close)}</b> proposal",
+                f"• ⚠️ <b>Belum Aman (Peringatan Status):</b> <b>{len(belum_aman_close)}</b> proposal",
             ]
 
-            for item in item_kirim:
-                lines.append(
-                    f"• <code>{html.escape(item['no_rb'])}</code> | <b>{html.escape(item['bu'])}</b> ({html.escape(item['tanggal'])})\n"
-                    f"  No: <code>{html.escape(item['no_proposal'])}</code> | Status: <b>{html.escape(item['status'])}</b>\n"
-                    f"  <i>{html.escape(item['judul'][:140])}</i>"
+            if belum_aman_close:
+                summary_lines.append("\n<b>Daftar OK Dirut Belum Aman di-Close:</b>")
+                for item in belum_aman_close:
+                    summary_lines.append(
+                        f"• <code>{html.escape(item['no_rb'])}</code> | <b>{html.escape(item['bu'])}</b> — "
+                        f"<i>{html.escape(item['ket_dialog'])}</i>"
+                    )
+
+            if aman_close:
+                summary_lines.append(
+                    "\n👇 <i>Pilih <b>Ok Close</b> atau <b>Batal</b> per proposal di bawah, "
+                    "atau gunakan <code>/okdirut close all</code> untuk menutup semua yang aman:</i>"
                 )
 
-            await kirim_pesan_panjang(bot, chat_id, "\n".join(lines))
-            logger.info(f"[OK DIRUT] Mengirim {len(item_kirim)} proposal OK Dirut ke Telegram.")
+            summary_kb = None
+            if len(aman_close) > 1:
+                summary_kb = InlineKeyboardMarkup([
+                    [
+                        InlineKeyboardButton(
+                            f"⚡ Close Semua OK Dirut Aman ({len(aman_close)})",
+                            callback_data="okclose:all:now",
+                        )
+                    ]
+                ])
+
+            await kirim_pesan_panjang(
+                bot,
+                chat_id,
+                "\n".join(summary_lines),
+                reply_markup=summary_kb,
+            )
+
+            # Kirim pilihan action "Ok Close" dan "Batal" per proposal yang aman di-Close
+            for idx, item in enumerate(aman_close, start=1):
+                card_text = (
+                    f"✅ <b>OK Dirut Siap Close ({idx}/{len(aman_close)})</b>\n"
+                    f"━━━━━━━━━━━━━━━━━━━━\n"
+                    f"<b>No. RB:</b> <code>{html.escape(item['no_rb'])}</code>\n"
+                    f"<b>No. Proposal:</b> <code>{html.escape(item['no_proposal'])}</code>\n"
+                    f"<b>Unit Bisnis:</b> {html.escape(item['bu'])}\n"
+                    f"<b>Tanggal:</b> {html.escape(item['tanggal'])}\n"
+                    f"<b>Status:</b> <b>{html.escape(item['status'])}</b>\n"
+                    f"<b>Judul:</b> {html.escape(item['judul'][:160])}\n"
+                    f"<b>Validasi Dialog:</b> <code>{html.escape(item['ket_dialog'])}</code>"
+                )
+                card_kb = InlineKeyboardMarkup([
+                    [
+                        InlineKeyboardButton(
+                            "✅ Ok Close",
+                            callback_data=f"okclose:one:{item['short_id']}",
+                        ),
+                        InlineKeyboardButton(
+                            "❌ Batal",
+                            callback_data=f"okclose:cancel:{item['short_id']}",
+                        ),
+                    ]
+                ])
+                await bot.send_message(
+                    chat_id=chat_id,
+                    text=card_text,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=card_kb,
+                )
 
         except Exception as e:
             logger.exception("Error saat memeriksa Update Status Pusat (OK Dirut):")
@@ -1091,6 +1194,207 @@ async def cek_status_ok_dirut(
                     text=f"❌ Gagal memeriksa Update Status Pusat:\n<code>{html.escape(str(e))}</code>",
                     parse_mode=ParseMode.HTML,
                 )
+
+
+async def eksekusi_close_okdirut(
+    bot,
+    chat_id: str,
+    target_short_ids: list[str] | None = None,
+    scan_if_empty: bool = True,
+):
+    if browser_lock.locked():
+        await bot.send_message(
+            chat_id=chat_id,
+            text="⏳ Bot sedang menjalankan proses lain. Tunggu sebentar...",
+        )
+        return
+
+    async with browser_lock:
+        state = load_state()
+        saved_safe = state.get("okdirut_safe_close", [])
+
+        if target_short_ids:
+            selected_items = [x for x in saved_safe if x.get("short_id") in target_short_ids]
+            if not selected_items:
+                await bot.send_message(
+                    chat_id=chat_id,
+                    text="ℹ️ Data proposal tidak ditemukan di antrean. Jalankan <code>/okdirut</code> ulang.",
+                    parse_mode=ParseMode.HTML,
+                )
+                return
+        else:
+            selected_items = list(saved_safe)
+
+        target_keys = {x["unique_key"] for x in selected_items}
+        use_auto_okdirut_scan = (not target_keys) and scan_if_empty
+
+        if not target_keys and not use_auto_okdirut_scan:
+            await bot.send_message(
+                chat_id=chat_id,
+                text="ℹ️ Tidak ada proposal OK Dirut yang siap di-Close. Jalankan <code>/okdirut</code> terlebih dahulu.",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+        label_info = (
+            f"<b>{len(selected_items)}</b> proposal terpilih"
+            if target_keys
+            else "semua proposal <b>OK Dirut</b> yang aman"
+        )
+        await bot.send_message(
+            chat_id=chat_id,
+            text=f"⚙️ Mengeksekusi <b>Close</b> untuk {label_info} di Update Status Pusat...",
+            parse_mode=ParseMode.HTML,
+        )
+
+        hasil_logs = []
+        closed_keys = set()
+        sudah_dicek = set()
+        berhasil_count = 0
+
+        try:
+            async with async_playwright() as p:
+                browser = await p.chromium.launch(
+                    headless=HEADLESS,
+                    args=["--no-sandbox", "--disable-dev-shm-usage"],
+                )
+                context = await browser.new_context(viewport={"width": 1440, "height": 900})
+                page = await context.new_page()
+
+                await login_portal(page)
+                await navigasi_ke_menu(page, "/admin/updatestatuspusat")
+                await _tunggu_baris_tabel(page, timeout_ms=25000)
+                await _maksimalkan_rows_per_page(page)
+
+                while True:
+                    rows = await page.locator("div.rdt_TableBody div.rdt_TableRow").all()
+                    target_row = None
+                    row_info = None
+
+                    for r in rows:
+                        status_val = await _get_cell_text(r, 9)
+                        row_full_text = " ".join(((await r.text_content()) or "").split())
+                        reg1 = await _get_cell_text(r, 2)
+                        reg2 = await _get_cell_text(r, 3)
+                        no_proposal = await _get_cell_text(r, 4) or "-"
+                        raw_rb = reg2 if reg2 and reg2 != "-" else (reg1 if reg1 and reg1 != "-" else "-")
+                        no_rb = normalize_rb(raw_rb) if raw_rb != "-" else "-"
+                        ukey = f"{no_rb}|{no_proposal}"
+
+                        if ukey in sudah_dicek:
+                            continue
+
+                        is_ok_dirut = (
+                            "ok dirut" in status_val.lower()
+                            or "ok dirut" in row_full_text.lower()
+                        )
+
+                        if target_keys:
+                            if ukey in target_keys:
+                                target_row = r
+                                row_info = {"ukey": ukey, "no_rb": no_rb, "no_proposal": no_proposal}
+                                break
+                        elif use_auto_okdirut_scan and is_ok_dirut:
+                            target_row = r
+                            row_info = {"ukey": ukey, "no_rb": no_rb, "no_proposal": no_proposal}
+                            break
+
+                    if not target_row:
+                        next_btn = page.locator("#pagination-next-page")
+                        if await next_btn.is_visible() and not await next_btn.is_disabled():
+                            await next_btn.click()
+                            await page.wait_for_timeout(1200)
+                            continue
+                        break
+
+                    ukey = row_info["ukey"]
+                    no_rb = row_info["no_rb"]
+                    sudah_dicek.add(ukey)
+
+                    try:
+                        close_btn = target_row.locator(
+                            '[data-column-id="12"] button, button:has-text("Close")'
+                        ).first
+                        if await close_btn.count() == 0 or await close_btn.is_disabled():
+                            hasil_logs.append(f"• <code>{html.escape(no_rb)}</code> — ⚠️ Tombol Close tidak aktif")
+                            continue
+
+                        await close_btn.scroll_into_view_if_needed()
+                        await close_btn.click()
+
+                        dialog = page.locator("div.cm-dialog").first
+                        await dialog.wait_for(state="visible", timeout=8000)
+
+                        title_text = ""
+                        if await dialog.locator(".cm-title").count() > 0:
+                            title_text = (await dialog.locator(".cm-title").inner_text()).strip()
+
+                        btn_ya_close = dialog.locator('button:has-text("Ya, Close")').first
+                        btn_ya_tetap = dialog.locator('button:has-text("Ya, Tetap Close")').first
+
+                        if (
+                            "konfirmasi aksi" in title_text.lower()
+                            and await btn_ya_close.count() > 0
+                            and await btn_ya_tetap.count() == 0
+                        ):
+                            await btn_ya_close.click()
+                            await dialog.wait_for(state="hidden", timeout=8000)
+                            await page.wait_for_timeout(1200)
+                            berhasil_count += 1
+                            closed_keys.add(ukey)
+                            hasil_logs.append(f"• <code>{html.escape(no_rb)}</code> — ✅ Berhasil di-Close")
+                            logger.info(f"[OK DIRUT CLOSE] {no_rb} berhasil di-Close.")
+                        else:
+                            await _tutup_dialog_batal(page, dialog)
+                            hasil_logs.append(
+                                f"• <code>{html.escape(no_rb)}</code> — ⚠️ Dilewati (muncul Peringatan Status)"
+                            )
+                            logger.warning(f"[OK DIRUT CLOSE] {no_rb} dilewati karena muncul Peringatan Status.")
+
+                    except Exception as err_row:
+                        hasil_logs.append(
+                            f"• <code>{html.escape(no_rb)}</code> — ❌ Error: {html.escape(str(err_row)[:80])}"
+                        )
+                        logger.error(f"[OK DIRUT CLOSE] Error pada {no_rb}: {err_row}")
+
+                await browser.close()
+
+            if target_keys:
+                for ukey in target_keys:
+                    if ukey not in sudah_dicek:
+                        rb_miss = ukey.split("|", 1)[0]
+                        hasil_logs.append(
+                            f"• <code>{html.escape(rb_miss)}</code> — ⚠️ Tidak ditemukan lagi di tabel"
+                        )
+
+            state["okdirut_safe_close"] = [
+                x for x in saved_safe if x.get("unique_key") not in closed_keys
+            ]
+            save_state(state)
+
+            if not hasil_logs:
+                await bot.send_message(
+                    chat_id=chat_id,
+                    text="✨ Tidak ditemukan proposal berstatus <b>OK Dirut</b> yang dapat di-Close.",
+                    parse_mode=ParseMode.HTML,
+                )
+                return
+
+            laporan = (
+                f"✅ <b>Eksekusi Close OK Dirut Selesai</b>\n"
+                f"• Berhasil di-Close: <b>{berhasil_count}</b> proposal\n\n"
+                f"<b>Detail per Nomor RB:</b>\n" + "\n".join(hasil_logs)
+            )
+            await kirim_pesan_panjang(bot, chat_id, laporan)
+
+        except Exception as e:
+            logger.exception("Error saat eksekusi Close OK Dirut:")
+            await bot.send_message(
+                chat_id=chat_id,
+                text=f"❌ Terjadi error saat eksekusi Close OK Dirut:\n<code>{html.escape(str(e))}</code>",
+                parse_mode=ParseMode.HTML,
+            )
+
 
 async def _tunggu_baris_tabel(page, timeout_ms: int = 20000) -> int:
     try:
@@ -1465,7 +1769,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• /cek — Jalankan verifikasi Inbox Cabang → Update Status Cabang → Inbox Pusat\n"
         "• /lanjut — Approve langsung antrean yang sudah ada di Update Status Cabang & Inbox Pusat\n"
         "• /antrean — Lihat daftar proposal pending di Inbox Cabang\n"
-        "• /okdirut — Cek status <b>OK Dirut</b> di Update Status Pusat (<code>/okdirut semua</code> untuk semua)\n"
+        "• /okdirut — Cek status <b>OK Dirut</b> + tombol <b>Ok Close / Batal</b> per proposal (<code>/okdirut close all</code> untuk close semua)\n"
         "• /cekclose — Cek daftar proposal aman di-Close di Update Status Pusat (konfirmasi dulu)\n"
         "• /detail <code>&lt;ID&gt;</code> — Kirim rincian & semua foto lampiran\n\n"
         "<b>Kontrol & Pengaturan:</b>\n"
@@ -1954,7 +2258,22 @@ async def cmd_rekap(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_okdirut(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_authorized(update):
         return
-    tampilkan_semua = bool(context.args and context.args[0].strip().lower() in ("semua", "all"))
+
+    args_joined = " ".join(context.args).strip().lower() if context.args else ""
+
+    if args_joined in ("close all", "closeall", "close"):
+        logger.info("[TELEGRAM] Perintah /okdirut close all diterima -> mengeksekusi Close OK Dirut aman...")
+        asyncio.create_task(
+            eksekusi_close_okdirut(
+                context.bot,
+                ALLOWED_CHAT_ID,
+                target_short_ids=None,
+                scan_if_empty=True,
+            )
+        )
+        return
+
+    tampilkan_semua = args_joined in ("semua", "all")
     logger.info(f"[TELEGRAM] Perintah /okdirut diterima (semua={tampilkan_semua})...")
     asyncio.create_task(
         cek_status_ok_dirut(
@@ -2032,6 +2351,50 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 text="❌ Eksekusi Close dibatalkan. Tidak ada proposal yang di-Close.",
             )
         return
+
+    if action == "okclose":
+        parts = row_id.split(":", 1)
+        sub_act = parts[0]
+        target_sid = parts[1] if len(parts) > 1 else ""
+
+        if sub_act == "cancel":
+            st = load_state()
+            saved_list = st.get("okdirut_safe_close", [])
+            cancelled_item = next((x for x in saved_list if x.get("short_id") == target_sid), None)
+            st["okdirut_safe_close"] = [x for x in saved_list if x.get("short_id") != target_sid]
+            save_state(st)
+            await query.edit_message_reply_markup(reply_markup=None)
+            rb_label = cancelled_item["no_rb"] if cancelled_item else target_sid
+            await context.bot.send_message(
+                chat_id=ALLOWED_CHAT_ID,
+                text=f"❌ Batal di-Close untuk <code>{html.escape(rb_label)}</code>.",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+        if sub_act == "one":
+            await query.edit_message_reply_markup(reply_markup=None)
+            asyncio.create_task(
+                eksekusi_close_okdirut(
+                    context.bot,
+                    ALLOWED_CHAT_ID,
+                    target_short_ids=[target_sid],
+                    scan_if_empty=False,
+                )
+            )
+            return
+
+        if sub_act == "all":
+            await query.edit_message_reply_markup(reply_markup=None)
+            asyncio.create_task(
+                eksekusi_close_okdirut(
+                    context.bot,
+                    ALLOWED_CHAT_ID,
+                    target_short_ids=None,
+                    scan_if_empty=True,
+                )
+            )
+            return
     rb_code = normalize_rb(row_id)
     state = load_state()
 
