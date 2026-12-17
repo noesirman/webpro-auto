@@ -1,4 +1,5 @@
 import os
+import sys
 import json
 import html
 import shutil
@@ -1782,7 +1783,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• /model <code>&lt;nama&gt;</code> — Ganti model Gemini AI\n\n"
         "<b>Monitoring:</b>\n"
         "• /status — Cek status layanan & konfigurasi aktif\n"
-        "• /rekap — Ringkasan hasil verifikasi hari ini"
+        "• /rekap — Ringkasan hasil verifikasi hari ini\n"
+        "• /update — Tarik update terbaru dari GitHub & restart bot"
     )
     await update.message.reply_text(teks, parse_mode=ParseMode.HTML)
 
@@ -2299,6 +2301,113 @@ async def cmd_close(update: Update, context: ContextTypes.DEFAULT_TYPE):
     asyncio.create_task(eksekusi_close_pusat(context.bot, ALLOWED_CHAT_ID))
 
 
+async def _jalankan_perintah_shell(cmd_args: list[str], cwd: str) -> tuple[int, str]:
+    proc = await asyncio.create_subprocess_exec(
+        *cmd_args,
+        cwd=cwd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT,
+    )
+    stdout, _ = await proc.communicate()
+    output = stdout.decode("utf-8", errors="replace").strip() if stdout else ""
+    return proc.returncode, output
+
+
+async def cmd_update(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_authorized(update):
+        return
+
+    force_update = bool(context.args and context.args[0].strip().lower() == "force")
+    if browser_lock.locked() and not force_update:
+        await update.message.reply_text(
+            "⏳ Bot sedang menjalankan proses browser saat ini. Tunggu selesai atau kirim <code>/update force</code>.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    repo_dir = os.path.dirname(os.path.abspath(__file__))
+    status_msg = await update.message.reply_text("🔄 Menarik pembaruan terbaru dari GitHub...")
+
+    try:
+        # Simpan hash commit sebelum pull untuk deteksi perubahan requirements.txt
+        _, old_head = await _jalankan_perintah_shell(["git", "rev-parse", "--short", "HEAD"], repo_dir)
+
+        rc_pull, out_pull = await _jalankan_perintah_shell(
+            ["git", "pull", "--ff-only", "origin", "main"],
+            repo_dir,
+        )
+        if rc_pull != 0:
+            await status_msg.edit_text(
+                f"❌ <b>Gagal melakukan git pull:</b>\n<code>{html.escape(out_pull[:3000])}</code>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+        _, new_head = await _jalankan_perintah_shell(["git", "rev-parse", "--short", "HEAD"], repo_dir)
+
+        # Jika requirements.txt ikut berubah, perbarui dependensi venv otomatis
+        req_note = ""
+        if old_head and new_head and old_head != new_head:
+            _, changed_files = await _jalankan_perintah_shell(
+                ["git", "diff", "--name-only", old_head, new_head],
+                repo_dir,
+            )
+            if "requirements.txt" in changed_files.splitlines():
+                await status_msg.edit_text("📦 Memperbarui dependensi dari <code>requirements.txt</code>...", parse_mode=ParseMode.HTML)
+                rc_pip, out_pip = await _jalankan_perintah_shell(
+                    [sys.executable, "-m", "pip", "install", "-r", "requirements.txt"],
+                    repo_dir,
+                )
+                if rc_pip != 0:
+                    await status_msg.edit_text(
+                        f"❌ <b>Gagal install requirements.txt:</b>\n<code>{html.escape(out_pip[:3000])}</code>",
+                        parse_mode=ParseMode.HTML,
+                    )
+                    return
+                req_note = "\n• Dependensi <code>requirements.txt</code> diperbarui."
+
+        # Validasi sintaks sebelum restart agar bot tidak mati jika kode bermasalah
+        rc_compile, out_compile = await _jalankan_perintah_shell(
+            [sys.executable, "-m", "py_compile", os.path.abspath(__file__)],
+            repo_dir,
+        )
+        if rc_compile != 0:
+            await status_msg.edit_text(
+                f"🚨 <b>Update dibatalkan (Syntax Error terdeteksi):</b>\n<code>{html.escape(out_compile[:3000])}</code>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+        if "Already up to date." in out_pull and not force_update:
+            await status_msg.edit_text(
+                f"✅ Kode sudah versi terbaru (<code>{html.escape(new_head)}</code>).\n"
+                f"<i>Kirim <code>/update force</code> jika tetap ingin me-restart bot.</i>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+        await status_msg.edit_text(
+            f"✅ <b>Update Berhasil!</b>\n"
+            f"• Commit: <code>{html.escape(old_head)}</code> → <code>{html.escape(new_head)}</code>{req_note}\n"
+            f"• Log Git: <code>{html.escape(out_pull[:600])}</code>\n\n"
+            f"♻️ <i>Merestart bot sekarang...</i>",
+            parse_mode=ParseMode.HTML,
+        )
+
+        logger.info(f"[UPDATE] Berhasil pull ({old_head} -> {new_head}), merestart proses bot...")
+        await asyncio.sleep(1.5)
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os.execv(sys.executable, [sys.executable, os.path.abspath(__file__)])
+
+    except Exception as e:
+        logger.exception("Error saat menjalankan /update:")
+        await status_msg.edit_text(
+            f"❌ Terjadi kesalahan saat update:\n<code>{html.escape(str(e))}</code>",
+            parse_mode=ParseMode.HTML,
+        )
+
+
 # ==========================================
 # 8. HANDLER INLINE BUTTONS (CALLBACK)
 # ==========================================
@@ -2504,6 +2613,7 @@ async def post_init(application: Application):
             BotCommand("mode", "Ubah mode (auto / confirm / direct)"),
             BotCommand("status", "Cek status bot & konfigurasi"),
             BotCommand("rekap", "Rekap verifikasi hari ini"),
+            BotCommand("update", "Tarik update dari GitHub & restart bot"),
             BotCommand("jadwal", "Atur interval & jam operasional otomatis"),
             BotCommand("pause", "Jeda pengecekan terjadwal"),
             BotCommand("resume", "Aktifkan pengecekan terjadwal"),
@@ -2593,6 +2703,7 @@ def main():
     app.add_handler(CommandHandler("model", cmd_model))
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CommandHandler("rekap", cmd_rekap))
+    app.add_handler(CommandHandler("update", cmd_update))
     app.add_handler(CallbackQueryHandler(handle_callback))
 
     init_state = load_state()
