@@ -257,6 +257,14 @@ async def cek_kesesuaian_ai(model_name: str, data_proposal: dict, catatan: str, 
 # ==========================================
 # 4. HELPER PLAYWRIGHT (3 TAHAP WORKFLOW)
 # ==========================================
+async def _ambil_pesan_toast(page) -> str:
+    try:
+        texts = await page.locator("div[data-rht-toaster]").all_inner_texts()
+        return " | ".join(t.strip() for t in texts if t and t.strip())
+    except Exception:
+        return ""
+
+
 async def login_portal(page):
     await page.goto(URL_PORTAL, wait_until="domcontentloaded")
     await page.wait_for_selector("#username, a[href='/admin/inboxcabang']", timeout=25000)
@@ -267,11 +275,9 @@ async def login_portal(page):
         await page.check("#rememberMe")
         await page.click("button.eureka-login__button--primary")
         try:
-            await page.wait_for_selector('a[href="/admin/inboxcabang"]', timeout=25000)
+            await page.wait_for_selector('a[href="/admin/inboxcabang"]', timeout=40000)
         except Exception as e:
-            toast = ""
-            if await page.locator("div[data-rht-toaster]").is_visible():
-                toast = (await page.locator("div[data-rht-toaster]").inner_text()).strip()
+            toast = await _ambil_pesan_toast(page)
             await page.screenshot(path="debug_login.png")
             raise RuntimeError(f"Login gagal. Pesan portal: '{toast}'") from e
 
