@@ -96,6 +96,8 @@ def load_state() -> dict:
         "okdirut_safe_close": [],
         "cekclose_time": "01:00",
         "cekclose_enabled": True,
+        "close_time": "03:00",
+        "close_enabled": True,
         "pending_stage2": [],
         "pending_stage3": [],
         "last_run": "-",
@@ -1628,28 +1630,35 @@ async def cek_kandidat_close_pusat(bot, chat_id: str, is_manual: bool = True):
                 parse_mode=ParseMode.HTML,
             )
 
-async def eksekusi_close_pusat(bot, chat_id: str):
+async def eksekusi_close_pusat(bot, chat_id: str, is_manual: bool = True):
     if browser_lock.locked():
-        await bot.send_message(
-            chat_id=chat_id,
-            text="⏳ Bot sedang sibuk, silakan coba konfirmasi Close beberapa detik lagi.",
-        )
+        if is_manual:
+            await bot.send_message(
+                chat_id=chat_id,
+                text="⏳ Bot sedang sibuk, silakan coba konfirmasi Close beberapa detik lagi.",
+            )
+        else:
+            logger.warning("[JADWAL CLOSE] Browser sedang sibuk, eksekusi jadwal /close dilewati.")
         return
 
     async with browser_lock:
         state = load_state()
         pending_list = state.get("pending_close_pusat", [])
         if not pending_list:
-            await bot.send_message(
-                chat_id=chat_id,
-                text="ℹ️ Tidak ada daftar proposal menunggu konfirmasi Close. Jalankan /cekclose terlebih dahulu.",
-            )
+            if is_manual:
+                await bot.send_message(
+                    chat_id=chat_id,
+                    text="ℹ️ Tidak ada daftar proposal menunggu konfirmasi Close. Jalankan /cekclose terlebih dahulu.",
+                )
+            else:
+                logger.info("[JADWAL CLOSE] Tidak ada proposal menunggu Close (antrean kosong).")
             return
 
         target_map = {item["unique_key"]: item for item in pending_list}
+        sumber_tag = "" if is_manual else " <i>(Jadwal Otomatis)</i>"
         await bot.send_message(
             chat_id=chat_id,
-            text=f"⚙️ Mengeksekusi <b>Close</b> untuk <b>{len(pending_list)}</b> proposal terkonfirmasi...",
+            text=f"⚙️ Mengeksekusi <b>Close</b>{sumber_tag} untuk <b>{len(pending_list)}</b> proposal terkonfirmasi...",
             parse_mode=ParseMode.HTML,
         )
 
@@ -2155,24 +2164,29 @@ async def cmd_jadwal(update: Update, context: ContextTypes.DEFAULT_TYPE):
     work_only_now = bool(state.get("work_hours_only", WORK_HOURS_ONLY))
     cc_time_now = state.get("cekclose_time", "01:00")
     cc_enabled_now = bool(state.get("cekclose_enabled", True))
+    cl_time_now = state.get("close_time", "03:00")
+    cl_enabled_now = bool(state.get("close_enabled", True))
 
     if not context.args:
         status_str = "⏸️ Dijeda (Paused)" if state.get("paused") else "▶️ Aktif"
         jam_str = "Senin–Jumat 08:00–18:00 WIB" if work_only_now else "24 Jam (Setiap Hari)"
         cc_str = f"▶️ Setiap hari pukul <b>{cc_time_now} WIB</b>" if cc_enabled_now else "⏸️ Nonaktif"
+        cl_str = f"▶️ Setiap hari pukul <b>{cl_time_now} WIB</b>" if cl_enabled_now else "⏸️ Nonaktif"
         await update.message.reply_text(
             f"⏰ <b>Pengaturan Jadwal Otomatis</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
             f"• <b>Status Cek Antrean:</b> {status_str}\n"
             f"• <b>Interval Cek:</b> Tiap <b>{interval_now} menit</b>\n"
             f"• <b>Jam Operasional:</b> {jam_str}\n"
-            f"• <b>Jadwal /cekclose Harian:</b> {cc_str}\n\n"
+            f"• <b>Jadwal /cekclose Harian:</b> {cc_str}\n"
+            f"• <b>Jadwal /close Harian:</b> {cl_str}\n\n"
             f"<b>Cara Ubah Jadwal:</b>\n"
             f"• <code>/jadwal 30</code> — Cek antrean tiap 30 menit\n"
             f"• <code>/jadwal jamkerja</code> — Aktif Senin–Jumat 08:00–18:00 WIB\n"
             f"• <code>/jadwal 24jam</code> — Aktif 24 jam penuh setiap hari\n"
             f"• <code>/jadwal cekclose 01:00</code> — Atur jam harian /cekclose\n"
-            f"• <code>/jadwal cekclose off</code> / <code>on</code> — Matikan/nyalakan jadwal /cekclose",
+            f"• <code>/jadwal close 03:00</code> — Atur jam harian /close\n"
+            f"• <code>/jadwal close off</code> / <code>on</code> — Matikan/nyalakan jadwal /close",
             parse_mode=ParseMode.HTML,
         )
         return
@@ -2220,6 +2234,51 @@ async def cmd_jadwal(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         await update.message.reply_text(
             "⚠️ Format waktu tidak valid. Gunakan contoh <code>/jadwal cekclose 01:00</code> atau <code>/jadwal cekclose off</code>.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    if arg == "close":
+        sub_arg = context.args[1].strip().lower() if len(context.args) > 1 else ""
+        if sub_arg == "off":
+            state["close_enabled"] = False
+            save_state(state)
+            await update.message.reply_text("⏸️ Jadwal harian <b>/close</b> dinonaktifkan.", parse_mode=ParseMode.HTML)
+            return
+        if sub_arg == "on":
+            state["close_enabled"] = True
+            save_state(state)
+            await update.message.reply_text(
+                f"▶️ Jadwal harian <b>/close</b> diaktifkan kembali (pukul <b>{cl_time_now} WIB</b>).",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        if ":" in sub_arg:
+            parts = sub_arg.split(":", 1)
+            if parts[0].isdigit() and parts[1].isdigit():
+                hh, mm = int(parts[0]), int(parts[1])
+                if 0 <= hh <= 23 and 0 <= mm <= 59:
+                    formatted_t = f"{hh:02d}:{mm:02d}"
+                    state["close_time"] = formatted_t
+                    state["close_enabled"] = True
+                    save_state(state)
+
+                    for job in context.job_queue.get_jobs_by_name("daily_close_job"):
+                        job.schedule_removal()
+
+                    context.job_queue.run_daily(
+                        scheduled_close,
+                        time=dt_time(hour=hh, minute=mm, tzinfo=WIB),
+                        name="daily_close_job",
+                    )
+                    await update.message.reply_text(
+                        f"✅ Jadwal harian <b>/close</b> diatur setiap hari pukul <b>{formatted_t} WIB</b>.",
+                        parse_mode=ParseMode.HTML,
+                    )
+                    return
+
+        await update.message.reply_text(
+            "⚠️ Format waktu tidak valid. Gunakan contoh <code>/jadwal close 03:00</code> atau <code>/jadwal close off</code>.",
             parse_mode=ParseMode.HTML,
         )
         return
@@ -2291,6 +2350,7 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"• <b>Jadwal Otomatis:</b> {status_jadwal}\n"
         f"• <b>Jam Operasional:</b> {jam_kerja}\n"
         f"• <b>Jadwal /cekclose:</b> {'Setiap hari ' + state.get('cekclose_time', '01:00') + ' WIB' if state.get('cekclose_enabled', True) else 'Nonaktif'}\n"
+        f"• <b>Jadwal /close:</b> {'Setiap hari ' + state.get('close_time', '03:00') + ' WIB' if state.get('close_enabled', True) else 'Nonaktif'}\n"
         f"• <b>Mode Eksekusi:</b> <code>{state['mode'].upper()}</code>\n"
         f"• <b>Model Gemini:</b> <code>{html.escape(state['model'])}</code>\n"
         f"• <b>Cek Terakhir:</b> {html.escape(state['last_run'])}\n"
@@ -2672,6 +2732,15 @@ async def scheduled_cekclose(context: ContextTypes.DEFAULT_TYPE):
     await cek_kandidat_close_pusat(context.bot, ALLOWED_CHAT_ID, is_manual=False)
 
 
+async def scheduled_close(context: ContextTypes.DEFAULT_TYPE):
+    state = load_state()
+    if not state.get("close_enabled", True):
+        return
+    jam_cfg = state.get("close_time", "03:00")
+    logger.info(f"[JADWAL CLOSE] Menjalankan eksekusi harian /close ({jam_cfg} WIB)...")
+    await eksekusi_close_pusat(context.bot, ALLOWED_CHAT_ID, is_manual=False)
+
+
 async def post_init(application: Application):
     await application.bot.set_my_commands(
         [
@@ -2705,7 +2774,8 @@ async def post_init(application: Application):
                 f"• <b>Mode Aktif:</b> <code>{state['mode'].upper()}</code>\n"
                 f"• <b>Model AI:</b> <code>{html.escape(state['model'])}</code>\n"
                 f"• <b>Jadwal Cek:</b> {jadwal_str}\n"
-                f"• <b>Jadwal /cekclose:</b> {'Setiap hari ' + state.get('cekclose_time', '01:00') + ' WIB' if state.get('cekclose_enabled', True) else 'Nonaktif'}"
+                f"• <b>Jadwal /cekclose:</b> {'Setiap hari ' + state.get('cekclose_time', '01:00') + ' WIB' if state.get('cekclose_enabled', True) else 'Nonaktif'}\n"
+                f"• <b>Jadwal /close:</b> {'Setiap hari ' + state.get('close_time', '03:00') + ' WIB' if state.get('close_enabled', True) else 'Nonaktif'}"
             ),
             parse_mode=ParseMode.HTML,
         )
@@ -2793,6 +2863,14 @@ def main():
         scheduled_cekclose,
         time=dt_time(hour=cc_hour, minute=cc_minute, tzinfo=WIB),
         name="daily_cekclose_job",
+    )
+
+    close_time_str = init_state.get("close_time", "03:00")
+    cl_hour, cl_minute = map(int, close_time_str.split(":"))
+    app.job_queue.run_daily(
+        scheduled_close,
+        time=dt_time(hour=cl_hour, minute=cl_minute, tzinfo=WIB),
+        name="daily_close_job",
     )
 
     logger.info("====================================================")
