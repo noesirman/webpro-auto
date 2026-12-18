@@ -87,8 +87,8 @@ def load_state() -> dict:
         "mode": "confirm" if DEFAULT_DRY_RUN else "auto",
         "paused": False,
         "model": DEFAULT_MODEL,
-        "interval_minutes": CHECK_INTERVAL_MINUTES,
-        "work_hours_only": WORK_HOURS_ONLY,
+        "interval_minutes": 15,
+        "work_hours_only": True,
         "ignored_ids": [],
         "notified_ids": [],
         "notified_ok_dirut": [],
@@ -98,6 +98,8 @@ def load_state() -> dict:
         "cekclose_enabled": True,
         "close_time": "03:00",
         "close_enabled": True,
+        "active_start": "06:00",
+        "active_end": "00:00",
         "pending_stage2": [],
         "pending_stage3": [],
         "last_run": "-",
@@ -2160,8 +2162,10 @@ async def cmd_jadwal(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_authorized(update):
         return
     state = load_state()
-    interval_now = int(state.get("interval_minutes", CHECK_INTERVAL_MINUTES))
-    work_only_now = bool(state.get("work_hours_only", WORK_HOURS_ONLY))
+    interval_now = int(state.get("interval_minutes", 15))
+    work_only_now = bool(state.get("work_hours_only", True))
+    act_start_now = state.get("active_start", "06:00")
+    act_end_now = state.get("active_end", "00:00")
     cc_time_now = state.get("cekclose_time", "01:00")
     cc_enabled_now = bool(state.get("cekclose_enabled", True))
     cl_time_now = state.get("close_time", "03:00")
@@ -2169,7 +2173,7 @@ async def cmd_jadwal(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if not context.args:
         status_str = "⏸️ Dijeda (Paused)" if state.get("paused") else "▶️ Aktif"
-        jam_str = "Senin–Jumat 08:00–18:00 WIB" if work_only_now else "24 Jam (Setiap Hari)"
+        jam_str = f"{act_start_now}–{act_end_now} WIB (Setiap Hari)" if work_only_now else "24 Jam (Setiap Hari)"
         cc_str = f"▶️ Setiap hari pukul <b>{cc_time_now} WIB</b>" if cc_enabled_now else "⏸️ Nonaktif"
         cl_str = f"▶️ Setiap hari pukul <b>{cl_time_now} WIB</b>" if cl_enabled_now else "⏸️ Nonaktif"
         await update.message.reply_text(
@@ -2181,12 +2185,12 @@ async def cmd_jadwal(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"• <b>Jadwal /cekclose Harian:</b> {cc_str}\n"
             f"• <b>Jadwal /close Harian:</b> {cl_str}\n\n"
             f"<b>Cara Ubah Jadwal:</b>\n"
-            f"• <code>/jadwal 30</code> — Cek antrean tiap 30 menit\n"
-            f"• <code>/jadwal jamkerja</code> — Aktif Senin–Jumat 08:00–18:00 WIB\n"
-            f"• <code>/jadwal 24jam</code> — Aktif 24 jam penuh setiap hari\n"
-            f"• <code>/jadwal cekclose 01:00</code> — Atur jam harian /cekclose\n"
-            f"• <code>/jadwal close 03:00</code> — Atur jam harian /close\n"
-            f"• <code>/jadwal close off</code> / <code>on</code> — Matikan/nyalakan jadwal /close",
+            f"• <code>/jadwal 15</code> — Ubah interval cek (contoh: 15, 30, 60 menit)\n"
+            f"• <code>/jadwal jamaktif</code> — Aktifkan mode jam terbatas (<code>{act_start_now}–{act_end_now} WIB</code>)\n"
+            f"• <code>/jadwal jam 06:00-00:00</code> — Atur rentang jam operasional cek\n"
+            f"• <code>/jadwal 24jam</code> — Aktifkan cek 24 jam penuh\n"
+            f"• <code>/jadwal cekclose 01:00</code> / <code>off</code> — Atur jadwal /cekclose\n"
+            f"• <code>/jadwal close 03:00</code> / <code>off</code> — Atur jadwal /close",
             parse_mode=ParseMode.HTML,
         )
         return
@@ -2283,12 +2287,56 @@ async def cmd_jadwal(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    arg = context.args[0].strip().lower()
+    if arg in ("jamaktif", "jamkerja"):
+        state["work_hours_only"] = True
+        save_state(state)
+        await update.message.reply_text(
+            f"✅ Mode jam terbatas diaktifkan: cek otomatis berjalan pukul <b>{act_start_now}–{act_end_now} WIB</b> (tiap <b>{interval_now} menit</b>).",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    if arg == "jam":
+        raw_range = "".join(context.args[1:]).strip().replace("s/d", "-").replace("sd", "-")
+        if "-" in raw_range:
+            s_part, e_part = raw_range.split("-", 1)
+            if ":" in s_part and ":" in e_part:
+                sh_s, sm_s = s_part.split(":", 1)
+                eh_s, em_s = e_part.split(":", 1)
+                if sh_s.isdigit() and sm_s.isdigit() and eh_s.isdigit() and em_s.isdigit():
+                    sh, sm, eh, em = int(sh_s), int(sm_s), int(eh_s), int(em_s)
+                    if 0 <= sh <= 23 and 0 <= sm <= 59 and 0 <= eh <= 23 and 0 <= em <= 59:
+                        fmt_start = f"{sh:02d}:{sm:02d}"
+                        fmt_end = f"{eh:02d}:{em:02d}"
+                        state["active_start"] = fmt_start
+                        state["active_end"] = fmt_end
+                        state["work_hours_only"] = True
+                        save_state(state)
+                        await update.message.reply_text(
+                            f"✅ Jam operasional cek diatur ke <b>{fmt_start}–{fmt_end} WIB</b> (tiap <b>{interval_now} menit</b>).",
+                            parse_mode=ParseMode.HTML,
+                        )
+                        return
+
+        await update.message.reply_text(
+            "⚠️ Format rentang jam tidak valid. Gunakan contoh <code>/jadwal jam 06:00-00:00</code>.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    if arg == "24jam":
+        state["work_hours_only"] = False
+        save_state(state)
+        await update.message.reply_text(
+            f"✅ Mode <b>24 Jam</b> diaktifkan: cek otomatis berjalan setiap hari tiap <b>{interval_now} menit</b>.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
 
     if arg.isdigit():
         menit = int(arg)
         if menit < 1 or menit > 1440:
-            await update.message.reply_text("⚠️ Masukkan angka interval antara <b>1</b> sampai <b>1440</b> menit (24 jam).", parse_mode=ParseMode.HTML)
+            await update.message.reply_text("⚠️ Masukkan interval antara <b>1</b> sampai <b>1440</b> menit.", parse_mode=ParseMode.HTML)
             return
 
         state["interval_minutes"] = menit
@@ -2300,40 +2348,20 @@ async def cmd_jadwal(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.job_queue.run_repeating(
             scheduled_check,
             interval=menit * 60,
-            first=menit * 60,
+            first=15,
             name="auto_check_job",
         )
-
-        catatan_pause = "\n<i>(Catatan: Jadwal sedang dijeda, kirim /resume untuk mengaktifkan)</i>" if state.get("paused") else ""
+        mode_jam = f"{act_start_now}–{act_end_now} WIB" if work_only_now else "24 Jam"
         await update.message.reply_text(
-            f"✅ Interval pengecekan otomatis diubah menjadi tiap <b>{menit} menit</b>.{catatan_pause}",
-            parse_mode=ParseMode.HTML,
-        )
-        return
-
-    if arg in ("jamkerja", "kerja", "office"):
-        state["work_hours_only"] = True
-        save_state(state)
-        await update.message.reply_text(
-            "✅ Jam operasional diubah ke <b>Jam Kerja (Senin–Jumat, 08:00–18:00 WIB)</b>.",
-            parse_mode=ParseMode.HTML,
-        )
-        return
-
-    if arg in ("24jam", "24", "full", "semua"):
-        state["work_hours_only"] = False
-        save_state(state)
-        await update.message.reply_text(
-            "✅ Jam operasional diubah ke <b>24 Jam Penuh (Setiap Hari)</b>.",
+            f"✅ Interval cek otomatis diubah menjadi tiap <b>{menit} menit</b> (Jam aktif: <b>{mode_jam}</b>).",
             parse_mode=ParseMode.HTML,
         )
         return
 
     await update.message.reply_text(
-        "⚠️ Format tidak dikenali. Gunakan <code>/jadwal 30</code>, <code>/jadwal 60</code>, <code>/jadwal jamkerja</code>, atau <code>/jadwal 24jam</code>.",
+        "⚠️ Perintah tidak dikenali. Kirim <code>/jadwal</code> untuk melihat format pengaturan.",
         parse_mode=ParseMode.HTML,
     )
-
 
 async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_authorized(update):
@@ -2342,7 +2370,7 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     interval_now = int(state.get("interval_minutes", CHECK_INTERVAL_MINUTES))
     work_only_now = bool(state.get("work_hours_only", WORK_HOURS_ONLY))
     status_jadwal = "⏸️ Dijeda (Paused)" if state["paused"] else f"▶️ Aktif (tiap {interval_now} menit)"
-    jam_kerja = "Senin–Jumat 08:00–18:00 WIB" if work_only_now else "24 Jam"
+    jam_kerja = f"{load_state().get('active_start', '06:00')}–{load_state().get('active_end', '00:00')} WIB" if work_only_now else "24 Jam"
     teks = (
         f"📡 <b>Status Bot Verifikasi Proposal</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
@@ -2709,19 +2737,39 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ==========================================
 # 9. PENJADWAL OTOMATIS & LIFECYCLE BOT
 # ==========================================
+def _dalam_jam_aktif(now_time: dt_time, start_str: str = "06:00", end_str: str = "00:00") -> bool:
+    try:
+        sh, sm = map(int, start_str.split(":"))
+        eh, em = map(int, end_str.split(":"))
+        t_start = dt_time(sh, sm)
+        t_end = dt_time(eh, em)
+    except Exception:
+        t_start = dt_time(6, 0)
+        t_end = dt_time(0, 0)
+
+    if t_start == t_end:
+        return True
+    if t_end == dt_time(0, 0):
+        return now_time >= t_start or now_time == dt_time(0, 0)
+    if t_start < t_end:
+        return t_start <= now_time <= t_end
+    return now_time >= t_start or now_time <= t_end
+
+
 async def scheduled_check(context: ContextTypes.DEFAULT_TYPE):
     state = load_state()
     if state.get("paused", False):
         return
 
-    if state.get("work_hours_only", WORK_HOURS_ONLY):
+    if state.get("work_hours_only", True):
         now = datetime.now(WIB)
-        if now.weekday() >= 5 or not (dt_time(8, 0) <= now.time() <= dt_time(18, 0)):
+        start_str = state.get("active_start", "06:00")
+        end_str = state.get("active_end", "00:00")
+        if not _dalam_jam_aktif(now.time(), start_str, end_str):
             return
 
     await proses_pengecekan_antrean(context.bot, ALLOWED_CHAT_ID, is_manual=False)
     await cek_status_ok_dirut(context.bot, ALLOWED_CHAT_ID, is_manual=False, tampilkan_semua=False)
-
 
 async def scheduled_cekclose(context: ContextTypes.DEFAULT_TYPE):
     state = load_state()
@@ -2849,7 +2897,7 @@ def main():
     app.add_handler(CallbackQueryHandler(handle_callback))
 
     init_state = load_state()
-    init_interval = int(init_state.get("interval_minutes", CHECK_INTERVAL_MINUTES))
+    init_interval = int(init_state.get("interval_minutes", 15))
     app.job_queue.run_repeating(
         scheduled_check,
         interval=init_interval * 60,
